@@ -26,6 +26,10 @@ impl Drop for Root {
 }
 
 fn root(f: &Fixture) -> Root {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("debug")
+        .with_test_writer()
+        .try_init();
     let dir = TempDir::new("root");
     let path = dir.0.join("Proton Drive");
     std::fs::create_dir(&path).unwrap();
