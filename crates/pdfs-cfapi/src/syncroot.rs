@@ -10,15 +10,22 @@
 //! its own reads see placeholders as they are. Hydration is for other
 //! processes, Explorer among them.
 //!
-//! Not yet handled: `CANCEL_FETCH_DATA` (a cancelled fetch runs to its end and
-//! its transfer is refused), deletes, renames and local edits (step 7), and
+//! A `CANCEL_FETCH_DATA` stops a fetch before its next transfer. A block
+//! already on its way from Drive still lands in the block cache, so a retry
+//! reads it from there.
+//!
+//! Not yet handled: deletes, renames and local edits (step 7), and
 //! the Explorer integration of `StorageProviderSyncRootManager` (step 8).
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
 
 use pdfs_vfs::listings::{ListError, ListingsHost};
 use pdfs_vfs::reads::{ReadError, ReadsHost};
@@ -102,6 +109,17 @@ pub fn unregister(path: &Path) -> windows::core::Result<()> {
 /// What every callback reaches through `CallbackContext`.
 struct Context<H> {
     provider: Arc<Provider<H>>,
+    /// Transfers Windows has cancelled, by transfer key, until their fetch
+    /// sees it.
+    cancelled: Mutex<HashSet<i64>>,
+    /// How many cancels have come, for tests and diagnostics.
+    cancels: AtomicU64,
+}
+
+impl<H> Context<H> {
+    fn take_cancel(&self, transfer: i64) -> bool {
+        self.cancelled.lock().remove(&transfer)
+    }
 }
 
 /// The OS callbacks of one sync root, routed to a provider. Disconnects on
@@ -109,7 +127,15 @@ struct Context<H> {
 pub struct Connection<H> {
     key: CF_CONNECTION_KEY,
     context: *mut Context<H>,
-    _table: Box<[CF_CALLBACK_REGISTRATION; 3]>,
+    _table: Box<[CF_CALLBACK_REGISTRATION; 4]>,
+}
+
+impl<H> Connection<H> {
+    /// How many fetches Windows has cancelled on this root.
+    pub fn cancels(&self) -> u64 {
+        // SAFETY: the context lives until drop.
+        unsafe { &*self.context }.cancels.load(Ordering::Relaxed)
+    }
 }
 
 // SAFETY: the context is only read, and the provider is `Sync`.
@@ -144,11 +170,19 @@ pub fn connect<H: ReadsHost + ListingsHost>(
             Callback: Some(on_fetch_data::<H>),
         },
         CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
+            Callback: Some(on_cancel_fetch_data::<H>),
+        },
+        CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_NONE,
             Callback: None,
         },
     ]);
-    let context = Box::into_raw(Box::new(Context { provider }));
+    let context = Box::into_raw(Box::new(Context {
+        provider,
+        cancelled: Mutex::new(HashSet::new()),
+        cancels: AtomicU64::new(0),
+    }));
     // SAFETY: the table and the context live as long as the connection.
     let key = unsafe {
         CfConnectSyncRoot(
@@ -311,6 +345,10 @@ unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost>(
     while at < end {
         let len = TRANSFER_CHUNK.min(end - at);
         let read = catch_unwind(AssertUnwindSafe(|| context.provider.data(&id, at, len)));
+        if context.take_cancel(info.TransferKey) {
+            tracing::debug!(at, "a cancelled fetch stops");
+            return;
+        }
         match read {
             Ok(Ok(bytes)) if bytes.len() as u64 == len => {
                 if !transfer_data(info, at, len, Some(&bytes), STATUS_SUCCESS) {
@@ -333,6 +371,18 @@ unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost>(
             }
         }
     }
+}
+
+unsafe extern "system" fn on_cancel_fetch_data<H: ReadsHost + ListingsHost>(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    // SAFETY: Windows passes a valid info, and the context is ours.
+    let info = unsafe { &*info };
+    let context = unsafe { &*(info.CallbackContext as *const Context<H>) };
+    tracing::debug!(transfer = info.TransferKey, "CANCEL_FETCH_DATA");
+    context.cancelled.lock().insert(info.TransferKey);
+    context.cancels.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Hand `[offset, offset + len)` to Windows, or report it failed with
