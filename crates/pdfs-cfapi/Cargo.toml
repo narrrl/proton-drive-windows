@@ -1,0 +1,30 @@
+[package]
+name = "pdfs-cfapi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "The Cloud Files adapter: a Windows sync root served by the shared pdfs-vfs services"
+
+[features]
+# The fake-Drive fixture, for the integration tests.
+test-support = ["pdfs-drive/sim"]
+
+[dependencies]
+pdfs-drive.workspace = true
+pdfs-store.workspace = true
+pdfs-vfs.workspace = true
+proton-drive-rs.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+pdfs-drive = { workspace = true, features = ["sim"] }
+
+[[test]]
+name = "windows"
+required-features = ["test-support"]
