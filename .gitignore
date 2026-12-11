@@ -1,2 +1,9 @@
 /target
+**/*.rs.bk
+*.pdb
+.env
+/rpmbuild
+/result
+/result-*
+/data/*.pmtiles
 Cargo.lock
