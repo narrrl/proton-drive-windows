@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pdfs_drive::DriveApi;
-use pdfs_drive::sim::fake_drive::{FakeDrive, Faults};
+use pdfs_drive::sim::fake_drive::{FakeClient, FakeDrive, Faults};
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::Db;
 
@@ -41,6 +41,8 @@ impl Drop for TempDir {
 pub struct Fixture {
     pub provider: Arc<Provider<StandaloneHost>>,
     pub drive: Arc<FakeDrive>,
+    /// The provider's connection to the fake Drive, for holds and faults.
+    pub client: FakeClient,
     pub big: Vec<u8>,
     pub rt: tokio::runtime::Runtime,
     pub dir: TempDir,
@@ -79,10 +81,17 @@ impl Fixture {
         let cache = Arc::new(
             ContentCache::open(dir.0.join("content"), dir.0.join("pins"), 0, db.clone()).unwrap(),
         );
-        let provider = Provider::standalone(root, Arc::new(client), db, cache, rt.handle().clone());
+        let provider = Provider::standalone(
+            root,
+            Arc::new(client.clone()),
+            db,
+            cache,
+            rt.handle().clone(),
+        );
         Fixture {
             provider: Arc::new(provider),
             drive,
+            client,
             big,
             rt,
             dir,

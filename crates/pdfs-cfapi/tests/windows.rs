@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use pdfs_cfapi::StandaloneHost;
 use pdfs_cfapi::syncroot::{self, Connection};
@@ -55,12 +56,16 @@ fn fetch(file: &Path, out: &Path) -> Vec<u8> {
 }
 
 fn root(f: &Fixture) -> Root {
+    root_at(f, "Proton Drive")
+}
+
+fn root_at(f: &Fixture, name: &str) -> Root {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("debug")
         .with_test_writer()
         .try_init();
     let dir = TempDir::new("root");
-    let path = dir.0.join("Proton Drive");
+    let path = dir.0.join(name);
     std::fs::create_dir(&path).unwrap();
     syncroot::register(
         &path,
@@ -101,4 +106,44 @@ fn a_folder_lists_and_its_files_hydrate() {
         fetch(&root.path.join("docs").join("b.txt"), &out.0),
         b"beta"
     );
+}
+
+/// A reader that goes away mid-fetch cancels it, and a later read of the same
+/// file still hydrates it whole.
+#[test]
+fn a_cancelled_fetch_stops_and_a_retry_completes() {
+    let f = Fixture::new();
+    let root = root_at(&f, "Proton Drive cancel");
+    let out = TempDir::new("out");
+    list(&root.path);
+    let big = root.path.join("big.bin");
+    let uid = f.drive.lookup("big.bin").unwrap();
+
+    let held = f.client.hold_next_download(&uid);
+    let copy = out.0.join("partial.bin");
+    let mut child = Command::new("cmd")
+        .arg("/c")
+        .args([
+            "copy".as_ref(),
+            "/b".as_ref(),
+            "/y".as_ref(),
+            big.as_os_str(),
+            copy.as_os_str(),
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !held.reached() {
+        assert!(Instant::now() < deadline, "the fetch never reached Drive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    let _ = child.wait();
+    while root.connection.as_ref().unwrap().cancels() == 0 {
+        assert!(Instant::now() < deadline, "Windows sent no cancel");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(held);
+
+    assert_eq!(fetch(&big, &out.0), f.big);
 }
