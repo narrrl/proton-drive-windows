@@ -20,15 +20,10 @@ use pdfs_vfs::listings::{ListError, ListingsHost};
 use pdfs_vfs::reads::{ReadError, ReadsHost};
 use tracing::warn;
 use windows::Win32::Foundation::{
-    CloseHandle, NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_CLOUD_FILE_UNSUCCESSFUL,
-    STATUS_SUCCESS,
+    NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
 };
 use windows::Win32::Storage::CloudFilters::*;
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::core::{GUID, PCWSTR};
 
 use crate::identity::Identity;
@@ -56,9 +51,7 @@ fn filetime(unix_secs: i64) -> i64 {
 }
 
 /// Make `path`, an existing empty folder, a sync root whose own identity is
-/// `root`, and the folder itself a placeholder that Windows populates on
-/// first enumeration. A registered folder that is not a placeholder is never
-/// asked about: it lists as empty.
+/// `root`.
 pub fn register(
     path: &Path,
     provider_name: &str,
@@ -91,39 +84,8 @@ pub fn register(
             &registration,
             &policies,
             CF_REGISTER_FLAG_NONE,
-        )?;
-    }
-    convert_root(&path, &identity)
-}
-
-/// Make the sync root folder a placeholder with on-demand population.
-fn convert_root(path: &[u16], identity: &[u8]) -> windows::core::Result<()> {
-    // SAFETY: `path` is NUL-terminated; the handle is closed below.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(path.as_ptr()),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )?
-    };
-    // SAFETY: a live handle, and the identity outlives the call.
-    let converted = unsafe {
-        CfConvertToPlaceholder(
-            handle,
-            Some(identity.as_ptr() as *const c_void),
-            identity.len() as u32,
-            CF_CONVERT_FLAG_MARK_IN_SYNC | CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION,
-            None,
-            None,
         )
-    };
-    // SAFETY: opened above.
-    let _ = unsafe { CloseHandle(handle) };
-    converted
+    }
 }
 
 /// Turn the sync root at `path` back into a plain folder.
