@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use pdfs_cfapi::StandaloneHost;
 use pdfs_cfapi::syncroot::{self, Connection};
 use pdfs_cfapi::test_support::{Fixture, TempDir};
+use pdfs_drive::sim::fake_drive::Faults;
 
 /// A registered, connected sync root; unregistered on drop.
 struct Root {
@@ -117,9 +118,12 @@ fn a_cancelled_fetch_stops_and_a_retry_completes() {
     let out = TempDir::new("out");
     list(&root.path);
     let big = root.path.join("big.bin");
-    let uid = f.drive.lookup("big.bin").unwrap();
 
-    let held = f.client.hold_next_download(&uid);
+    // Every Drive call now takes 3 s, so the copy is still waiting on its
+    // first block when its reader goes away.
+    let mut slow = Faults::none();
+    slow.latency_ms = (3000, 3000);
+    f.client.set_faults(slow);
     let copy = out.0.join("partial.bin");
     let mut child = Command::new("cmd")
         .arg("/c")
@@ -132,18 +136,15 @@ fn a_cancelled_fetch_stops_and_a_retry_completes() {
         ])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !held.reached() {
-        assert!(Instant::now() < deadline, "the fetch never reached Drive");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    std::thread::sleep(Duration::from_millis(1500));
     child.kill().unwrap();
     let _ = child.wait();
+    let deadline = Instant::now() + Duration::from_secs(30);
     while root.connection.as_ref().unwrap().cancels() == 0 {
         assert!(Instant::now() < deadline, "Windows sent no cancel");
         std::thread::sleep(Duration::from_millis(20));
     }
-    drop(held);
+    f.client.set_faults(Faults::none());
 
     assert_eq!(fetch(&big, &out.0), f.big);
 }
