@@ -6,6 +6,10 @@
 //! first enumeration (`FETCH_PLACEHOLDERS`, full population policy) and files
 //! hydrate progressively (`FETCH_DATA`), each answered with `CfExecute`.
 //!
+//! Windows sends no callback for I/O by the process that connected the root:
+//! its own reads see placeholders as they are. Hydration is for other
+//! processes, Explorer among them.
+//!
 //! Not yet handled: `CANCEL_FETCH_DATA` (a cancelled fetch runs to its end and
 //! its transfer is refused), deletes, renames and local edits (step 7), and
 //! the Explorer integration of `StorageProviderSyncRootManager` (step 8).
@@ -222,6 +226,7 @@ unsafe extern "system" fn on_fetch_placeholders<H: ReadsHost + ListingsHost>(
     let folder = unsafe { identity_of(info) }
         .map(|id| id.uid)
         .unwrap_or_else(|| context.provider.root().clone());
+    tracing::debug!(%folder, "FETCH_PLACEHOLDERS");
     let answer = catch_unwind(AssertUnwindSafe(|| context.provider.placeholders(&folder)));
     let (items, status) = match answer {
         Ok(Ok(population)) => (population.items, STATUS_SUCCESS),
@@ -292,6 +297,7 @@ unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost>(
     let fetch = unsafe { (*params).Anonymous.FetchData };
     let offset = fetch.RequiredFileOffset.max(0) as u64;
     let wanted = fetch.RequiredLength.max(0) as u64;
+    tracing::debug!(offset, wanted, "FETCH_DATA");
     let Some(id) = (unsafe { identity_of(info) }) else {
         transfer_data(info, offset, wanted, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
         return;

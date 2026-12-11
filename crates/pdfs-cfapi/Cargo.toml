@@ -23,6 +23,7 @@ tracing.workspace = true
 windows.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 pdfs-drive = { workspace = true, features = ["sim"] }
 
 [[test]]
