@@ -164,7 +164,6 @@ fn placeholder(node: &Node, local: &str) -> Placeholder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::test_support::Fixture;
 
     #[test]

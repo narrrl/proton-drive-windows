@@ -75,8 +75,8 @@ pub fn register(
     registration.ProviderId = PROVIDER_ID;
     let mut policies: CF_SYNC_POLICIES = unsafe { std::mem::zeroed() };
     policies.StructSize = size_of::<CF_SYNC_POLICIES>() as u32;
-    policies.Hydration.Primary.us = CF_HYDRATION_POLICY_PROGRESSIVE.0 as u16;
-    policies.Population.Primary.us = CF_POPULATION_POLICY_FULL.0 as u16;
+    policies.Hydration.Primary = CF_HYDRATION_POLICY_PROGRESSIVE;
+    policies.Population.Primary = CF_POPULATION_POLICY_FULL;
     // SAFETY: the pointers are to live locals.
     unsafe {
         CfRegisterSyncRoot(
@@ -266,7 +266,8 @@ fn transfer_placeholders(info: &CF_CALLBACK_INFO, items: &[Placeholder], status:
     // SAFETY: a plain C struct, valid when zeroed; writing a union field is
     // what selects it.
     let mut params: CF_OPERATION_PARAMETERS = unsafe { std::mem::zeroed() };
-    let member = &mut params.Anonymous.TransferPlaceholders;
+    // SAFETY: the union is zeroed, and this member is the one written.
+    let member = unsafe { &mut params.Anonymous.TransferPlaceholders };
     member.Flags = CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
     member.CompletionStatus = status;
     member.PlaceholderTotalCount = creates.len() as i64;
@@ -340,7 +341,8 @@ fn transfer_data(
     let op = operation(info, CF_OPERATION_TYPE_TRANSFER_DATA);
     // SAFETY: as in `transfer_placeholders`.
     let mut params: CF_OPERATION_PARAMETERS = unsafe { std::mem::zeroed() };
-    let member = &mut params.Anonymous.TransferData;
+    // SAFETY: the union is zeroed, and this member is the one written.
+    let member = unsafe { &mut params.Anonymous.TransferData };
     member.Flags = CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
     member.CompletionStatus = status;
     member.Buffer = bytes.map_or(std::ptr::null(), |b| b.as_ptr() as *const c_void);
