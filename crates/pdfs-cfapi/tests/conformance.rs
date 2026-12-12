@@ -30,7 +30,23 @@ const SERVE_ENV: &str = "PDFS_CFAPI_SERVE_ROOT";
 
 /// Scenarios Windows answers differently, with the reason. Each is expected
 /// to fail; one that passes is reported, so the list stays true.
-const WINDOWS_DIFFERS: &[(&str, &str)] = &[];
+const WINDOWS_DIFFERS: &[(&str, &str)] = &[
+    (
+        "folders_list_their_children",
+        "CreateDirectory below a file fails with ERROR_PATH_NOT_FOUND, not ENOTDIR: \
+         Win32 has no error for a path component that is a file",
+    ),
+    (
+        "a_rename_refuses_what_posix_refuses",
+        "MoveFileEx of a folder into itself fails with ERROR_ACCESS_DENIED, not EINVAL; \
+         the other refusals match",
+    ),
+    (
+        "removing_follows_posix",
+        "DeleteFile of a folder fails with ERROR_ACCESS_DENIED, not EISDIR; the other \
+         refusals match",
+    ),
+];
 
 /// File calls by path below the sync root, as a program makes them.
 struct Win {
