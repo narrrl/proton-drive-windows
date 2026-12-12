@@ -26,7 +26,7 @@ pub mod syncroot;
 
 pub use host::StandaloneHost;
 pub use identity::Identity;
-pub use local::{Local, LocalError};
+pub use local::{Local, LocalError, Refusal, below_root};
 pub use provider::{Parts, Placeholder, Population, Provider};
 
 #[cfg(any(test, feature = "test-support"))]

@@ -53,6 +53,74 @@ impl<E> From<FileError<E>> for LocalError<E> {
     }
 }
 
+/// How a refused change is reported to the OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A folder that still has children.
+    NotEmpty,
+    /// The item may not be changed: read-only, or shared without edit rights.
+    /// The namespace service reports that through the host's own error, so
+    /// only an edit says it here.
+    Denied,
+    /// The new name is taken and may not be replaced.
+    Exists,
+    /// In use by a handle that has to close first.
+    Busy,
+    /// Anything else, an unknown item included: the change is refused, so the
+    /// sync root never shows something Drive does not have.
+    Failed,
+}
+
+impl<E> LocalError<E> {
+    pub fn refusal(&self) -> Refusal {
+        match self {
+            LocalError::Namespace(NamespaceError::NotEmpty) => Refusal::NotEmpty,
+            LocalError::File(FileError::Denied) => Refusal::Denied,
+            LocalError::Namespace(NamespaceError::Exists) => Refusal::Exists,
+            LocalError::Namespace(NamespaceError::Busy) | LocalError::File(FileError::Busy) => {
+                Refusal::Busy
+            }
+            _ => Refusal::Failed,
+        }
+    }
+}
+
+/// The names of `path` below the sync root at `root`, or `None` for a path
+/// outside it. Both are Windows paths, compared without regard to case as
+/// NTFS compares them. `root` may be a full path (`C:\...`, or `\\?\C:\...`
+/// as `canonicalize` gives it) and `path` relative to the volume
+/// (`\Users\...`), as Cloud Files reports a rename target.
+pub fn below_root(root: &str, path: &str) -> Option<Vec<String>> {
+    fn volume_relative(path: &str) -> String {
+        let path = path.replace('/', "\\");
+        let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        let bytes = path.as_bytes();
+        let path = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            &path[2..]
+        } else {
+            path
+        };
+        path.trim_end_matches('\\').to_string()
+    }
+    let root = volume_relative(root);
+    let path = volume_relative(path);
+    let root_lower = root.to_lowercase();
+    let path_lower = path.to_lowercase();
+    let rest = path_lower.strip_prefix(&root_lower)?;
+    if !(rest.is_empty() || rest.starts_with('\\')) {
+        return None;
+    }
+    // The same cut in the original spelling: lowercasing kept the length of
+    // every character the two share, or the prefix test above failed.
+    let rest = path.get(root.len()..)?;
+    Some(
+        rest.split('\\')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 /// A node as the tree holds it: where it is and what Drive calls it.
 struct Found {
     ino: u64,
@@ -111,6 +179,34 @@ where
     /// The identity a placeholder for the tree's node `ino` carries.
     fn identity(&self, ino: u64) -> Result<Identity, LocalError<E>> {
         let st = self.parts.state();
+        let node = &st.entries.get(&ino).ok_or(LocalError::Unknown)?.node;
+        Ok(identity_of(node))
+    }
+
+    /// The folder at `names` below the sync root, each name as it is on
+    /// disk. Matched without regard to case, as NTFS matches.
+    pub fn folder_at(&self, names: &[String]) -> Result<Identity, LocalError<E>> {
+        let st = self.parts.state();
+        let mut ino = *st.roots.iter().next().ok_or(LocalError::Unknown)?;
+        for name in names {
+            let wanted = name.to_lowercase();
+            ino = st
+                .children
+                .get(&ino)
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|kid| {
+                    st.entries.get(kid).is_some_and(|e| {
+                        !e.unlinked
+                            && e.node.is_folder()
+                            && Platform::Windows
+                                .encode(&e.node.name)
+                                .is_ok_and(|local| local.to_lowercase() == wanted)
+                    })
+                })
+                .ok_or(LocalError::Unknown)?;
+        }
         let node = &st.entries.get(&ino).ok_or(LocalError::Unknown)?.node;
         Ok(identity_of(node))
     }
@@ -384,5 +480,64 @@ mod tests {
             r.local.delete(&stranger),
             Err(LocalError::<HostError>::Unknown)
         ));
+    }
+
+    #[test]
+    fn a_path_below_the_root_gives_its_names() {
+        let root = r"\\?\C:\Users\Runner\Proton Drive";
+        assert_eq!(
+            below_root(root, r"\Users\runner\proton drive\Docs\new？.txt"),
+            Some(vec!["Docs".to_string(), "new？.txt".to_string()])
+        );
+        assert_eq!(
+            below_root(
+                r"C:\Users\Runner\Proton Drive\",
+                r"C:\Users\Runner\Proton Drive"
+            ),
+            Some(vec![])
+        );
+        assert_eq!(below_root(root, r"\Users\Runner\Proton Drive2\x"), None);
+        assert_eq!(below_root(root, r"\Users\Runner\Desktop\x"), None);
+    }
+
+    #[test]
+    fn a_folder_is_found_by_its_windows_name_in_any_case() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        r.listed(&top);
+        let docs = r.item(&top, "docs");
+        assert_eq!(r.local.folder_at(&[]).unwrap().uid, top.uid);
+        assert_eq!(r.local.folder_at(&["DOCS".into()]).unwrap().uid, docs.uid);
+        assert!(matches!(
+            r.local.folder_at(&["a.txt".into()]),
+            Err(LocalError::Unknown)
+        ));
+        assert!(matches!(
+            r.local.folder_at(&["nope".into()]),
+            Err(LocalError::Unknown)
+        ));
+    }
+
+    #[test]
+    fn refusals_say_why() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let docs = r.item(&top, "docs");
+        r.listed(&docs);
+        assert_eq!(
+            r.local.delete(&docs).unwrap_err().refusal(),
+            Refusal::NotEmpty
+        );
+        let gone = Identity {
+            uid: NodeUid::new(
+                proton_drive_rs::proton_sdk::ids::VolumeId::from("vol"),
+                proton_drive_rs::proton_sdk::ids::LinkId::from("gone"),
+            ),
+            ..docs
+        };
+        assert_eq!(
+            r.local.delete(&gone).unwrap_err().refusal(),
+            Refusal::Failed
+        );
     }
 }
