@@ -19,8 +19,11 @@
 //! tree and the queue have it; a refusal fails the user's delete or rename.
 //! A rename out of the root trashes the Drive item, as a delete does.
 //!
-//! Not yet handled: edits of hydrated files and new files (found by a
-//! directory watcher, step 7), and the Explorer integration of
+//! Edits of hydrated files and new items, which Windows does not report,
+//! are found by a watch on the root ([`crate::watch`]) that runs as long as
+//! the connection.
+//!
+//! Not yet handled: the Explorer integration of
 //! `StorageProviderSyncRootManager` (step 8).
 
 use std::collections::HashSet;
@@ -50,6 +53,7 @@ use windows::core::{GUID, PCWSTR};
 use crate::identity::Identity;
 use crate::local::{Local, LocalError, Refusal, below_root};
 use crate::provider::{Placeholder, Provider};
+use crate::watch::Watch;
 
 /// This provider's id. Windows keys a sync root's registration by it.
 pub const PROVIDER_ID: GUID = GUID::from_u128(0x6c1f5a52_9a5e_4c1b_8d7e_2f8e4b1c9a31);
@@ -64,7 +68,7 @@ const TRANSFER_ALIGN: u64 = 4096;
 /// Seconds from 1601-01-01, where `FILETIME` counts from, to the Unix epoch.
 const EPOCH_AS_FILETIME_SECS: i64 = 11_644_473_600;
 
-fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+pub(crate) fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
@@ -143,6 +147,8 @@ pub struct Connection<H, L> {
     key: CF_CONNECTION_KEY,
     context: *mut Context<H, L>,
     _table: Box<[CF_CALLBACK_REGISTRATION; 6]>,
+    /// Stopped before the callbacks are disconnected.
+    watch: Option<Watch>,
 }
 
 impl<H, L> Connection<H, L> {
@@ -159,6 +165,7 @@ unsafe impl<H: Send + Sync, L: Send + Sync> Send for Connection<H, L> {}
 
 impl<H, L> Drop for Connection<H, L> {
     fn drop(&mut self) {
+        drop(self.watch.take());
         // SAFETY: the key came from `CfConnectSyncRoot`. After it returns no
         // callback runs, so the context can go.
         unsafe {
@@ -183,17 +190,26 @@ where
     type E = E;
 }
 
+/// `path` in full, long names and all, as Windows reports paths in the root.
+fn canonical(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Serve the sync root at `path` from `provider`, with what the user changes
 /// in it going to `local`, which shares the provider's tree.
-pub fn connect<H: ReadsHost + ListingsHost, L: ChangeHost>(
+pub fn connect<H: ReadsHost + ListingsHost, L: ChangeHost + Send + Sync + 'static>(
     path: &Path,
     provider: Arc<Provider<H>>,
     local: Arc<Local<L>>,
-) -> windows::core::Result<Connection<H, L>> {
-    let root = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+) -> windows::core::Result<Connection<H, L>>
+where
+    L::E: Send,
+{
+    let watch = Watch::start(path, canonical(path), local.clone())?;
+    let root = canonical(path);
     let path = wide(path);
     let table = Box::new([
         CF_CALLBACK_REGISTRATION {
@@ -242,6 +258,7 @@ pub fn connect<H: ReadsHost + ListingsHost, L: ChangeHost>(
             key,
             context,
             _table: table,
+            watch: Some(watch),
         }),
         Err(error) => {
             // SAFETY: never handed to Windows.

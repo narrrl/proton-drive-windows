@@ -23,6 +23,8 @@ pub mod local;
 pub mod provider;
 #[cfg(windows)]
 pub mod syncroot;
+#[cfg(windows)]
+pub mod watch;
 
 pub use host::StandaloneHost;
 pub use identity::Identity;
