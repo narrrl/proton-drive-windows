@@ -27,7 +27,12 @@ windows.workspace = true
 [dev-dependencies]
 tracing-subscriber.workspace = true
 pdfs-drive = { workspace = true, features = ["sim"] }
+pdfs-vfs = { workspace = true, features = ["test-support"] }
 
 [[test]]
 name = "windows"
+required-features = ["test-support"]
+
+[[test]]
+name = "conformance"
 required-features = ["test-support"]
