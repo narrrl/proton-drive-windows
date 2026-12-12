@@ -127,6 +127,7 @@ fn placeholder_state(handle: &Owned) -> windows::core::Result<Option<(bool, Opti
 /// Settle one changed path.
 fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
     let Some(mut names) = below_root(root, &path.to_string_lossy()) else {
+        debug!(path = %path.display(), "a change outside the sync root");
         return Settled::Done;
     };
     let Some(name) = names.pop() else {
@@ -135,11 +136,13 @@ fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
     };
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         // Gone again: a temporary file, or renamed on.
+        debug!(path = %path.display(), "a changed item is gone");
         return Settled::Done;
     };
     let handle = match open(path) {
         Ok(handle) => handle,
         Err(error) if error.code() == HRESULT::from_win32(ERROR_SHARING_VIOLATION.0) => {
+            debug!(path = %path.display(), "a changed item is still open");
             return Settled::Retry;
         }
         Err(error) => {
@@ -155,7 +158,10 @@ fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
         }
     };
     match state {
-        Some((true, _)) => Settled::Done,
+        Some((true, _)) => {
+            debug!(path = %path.display(), "a changed placeholder is in sync");
+            Settled::Done
+        }
         Some((false, _)) if metadata.is_dir() => Settled::Done,
         Some((false, None)) => {
             warn!(path = %path.display(), "a placeholder without an identity of ours changed");
@@ -299,7 +305,10 @@ impl Watch {
         }?));
         let stop = Arc::new(AtomicBool::new(false));
         let (changed, arrivals) = mpsc::channel::<PathBuf>();
-        let base = path.to_path_buf();
+        // Change records name paths below the watched folder. Joined to the
+        // canonical root, they compare with it in `below_root`; joined to
+        // `path`, a short name in it (`RUNNER~1`) put every one outside.
+        let base = PathBuf::from(&root);
         let reader = {
             let directory = directory.clone();
             let stop = stop.clone();
