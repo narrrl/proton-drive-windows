@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/pdfs-cfapi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.99"
+repository = "https://github.com/narrrl/proton-drive-windows"
+
+[workspace.dependencies]
+# The shared services, from proton-drive-linux main.
+pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+proton-drive-rs = "0.15.1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+parking_lot = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Storage_CloudFilters",
+  "Win32_Storage_FileSystem",
+  "Win32_System_CorrelationVector",
+] }
