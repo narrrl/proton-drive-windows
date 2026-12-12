@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use pdfs_cfapi::StandaloneHost;
@@ -15,11 +16,18 @@ use pdfs_cfapi::syncroot::{self, Connection};
 use pdfs_cfapi::test_support::{Fixture, TempDir};
 use pdfs_drive::sim::fake_drive::Faults;
 
+/// Held by each test for as long as its sync root is registered. Roots of
+/// one provider registered and unregistered in parallel fail the
+/// registration with `ERROR_NOT_FOUND` (0x80070490).
+static ONE_ROOT_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// A registered, connected sync root; unregistered on drop.
 struct Root {
     connection: Option<Connection<StandaloneHost>>,
     path: PathBuf,
     _dir: TempDir,
+    /// Last, so it is let go after the unregister in `drop`.
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Drop for Root {
@@ -65,6 +73,10 @@ fn root_at(f: &Fixture, name: &str) -> Root {
         .with_env_filter("debug")
         .with_test_writer()
         .try_init();
+    // A test that panicked still unregistered its root on the way out.
+    let serial = ONE_ROOT_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("root");
     let path = dir.0.join(name);
     std::fs::create_dir(&path).unwrap();
@@ -80,6 +92,7 @@ fn root_at(f: &Fixture, name: &str) -> Root {
         connection: Some(connection),
         path,
         _dir: dir,
+        _serial: serial,
     }
 }
 
