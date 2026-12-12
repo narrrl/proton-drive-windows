@@ -10,11 +10,10 @@ rust-version = "1.99"
 repository = "https://github.com/narrrl/proton-drive-windows"
 
 [workspace.dependencies]
-# The shared services. Pinned to the branch that holds Windows steps 3 to 5
-# until they are on main in proton-drive-linux.
-pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/windows-changes" }
-pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/windows-changes" }
-pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/windows-changes" }
+# The shared services, from proton-drive-linux main.
+pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
 proton-drive-rs = "0.15.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 parking_lot = "0.12"
