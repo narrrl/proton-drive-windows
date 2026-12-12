@@ -10,12 +10,11 @@ rust-version = "1.99"
 repository = "https://github.com/narrrl/proton-drive-windows"
 
 [workspace.dependencies]
-# The shared services. On the branch that makes the headless store host
-# public (narrrl/proton-drive-linux#247) until it is on main.
-pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-public-store-host" }
-pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-public-store-host" }
-pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-public-store-host" }
-pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-public-store-host" }
+# The shared services.
+pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
 proton-drive-rs = "0.15.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 parking_lot = "0.12"
