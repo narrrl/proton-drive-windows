@@ -1,0 +1,388 @@
+//! What the user changes in the sync root: deletes, renames, new files and
+//! folders, and edits to hydrated files, mapped onto the shared services.
+//!
+//! Cloud Files reports a delete or a rename of a placeholder before it
+//! happens (`NOTIFY_DELETE`, `NOTIFY_RENAME`) and lets the provider refuse
+//! it. An edit arrives as a whole file that changed on disk, and a new file is
+//! an ordinary file the provider turns into a placeholder. [`Local`] takes
+//! each of these by the placeholder's [`Identity`] and a Windows name, finds
+//! the node in the tree [`crate::Provider`] fills, and asks
+//! `pdfs_vfs::namespace::Namespace` or `pdfs_vfs::files::Files`, the services
+//! the FUSE adapter uses. Like [`crate::Provider`], it knows nothing of
+//! Windows, so its tests run on every platform.
+//!
+//! The host behind both services queues and uploads the change. The upload
+//! queue still lives in proton-drive-linux's `pdfs-fuse`, so the tests serve
+//! them with `pdfs_vfs::headless::LocalHost`, which keeps changes in the store
+//! and the tree.
+
+use std::path::Path;
+
+use pdfs_drive::{node_revision_id, node_size};
+use pdfs_vfs::files::{FileError, Files, FilesHost, LocalBase};
+use pdfs_vfs::names::Platform;
+use pdfs_vfs::namespace::{Namespace, NamespaceError, NamespaceHost, RenameFlags};
+use proton_drive_rs::Node;
+use proton_drive_rs::proton_sdk::ids::NodeUid;
+use tracing::debug;
+
+use crate::identity::Identity;
+use crate::provider::Parts;
+
+/// Why a change from the sync root was refused or failed.
+#[derive(Debug)]
+pub enum LocalError<E> {
+    /// No placeholder the tree knows carries this identity: a folder that was
+    /// never listed, or an item already gone.
+    Unknown,
+    /// The namespace service refused or failed the change.
+    Namespace(NamespaceError<E>),
+    /// The open-file service refused or failed the edit.
+    File(FileError<E>),
+}
+
+impl<E> From<NamespaceError<E>> for LocalError<E> {
+    fn from(error: NamespaceError<E>) -> Self {
+        LocalError::Namespace(error)
+    }
+}
+
+impl<E> From<FileError<E>> for LocalError<E> {
+    fn from(error: FileError<E>) -> Self {
+        LocalError::File(error)
+    }
+}
+
+/// A node as the tree holds it: where it is and what Drive calls it.
+struct Found {
+    ino: u64,
+    parent: u64,
+    /// Drive's name, which the services take; not the escaped Windows one.
+    name: String,
+    is_dir: bool,
+}
+
+/// The local side of one sync root.
+pub struct Local<H> {
+    parts: Parts,
+    files: Files<H>,
+    namespace: Namespace<H>,
+}
+
+impl<H, E> Local<H>
+where
+    H: FilesHost<Error = E> + NamespaceHost<Error = E> + Clone,
+    E: std::fmt::Debug,
+{
+    /// The local side over `parts`, the tree and store a [`crate::Provider`]
+    /// fills, with `host` behind both services.
+    pub fn new(parts: Parts, host: H) -> Self {
+        Local {
+            files: Files::new(
+                parts.tree.clone(),
+                parts.db.clone(),
+                parts.cache.clone(),
+                parts.writes.clone(),
+                host.clone(),
+            ),
+            namespace: Namespace::new(
+                parts.tree.clone(),
+                parts.db.clone(),
+                parts.cache.clone(),
+                parts.writes.clone(),
+                host,
+            ),
+            parts,
+        }
+    }
+
+    fn find(&self, uid: &NodeUid) -> Result<Found, LocalError<E>> {
+        let st = self.parts.state();
+        let ino = *st.by_uid.get(uid).ok_or(LocalError::Unknown)?;
+        let entry = st.entries.get(&ino).ok_or(LocalError::Unknown)?;
+        Ok(Found {
+            ino,
+            parent: entry.parent,
+            name: entry.node.name.clone(),
+            is_dir: entry.node.is_folder(),
+        })
+    }
+
+    /// The identity a placeholder for the tree's node `ino` carries.
+    fn identity(&self, ino: u64) -> Result<Identity, LocalError<E>> {
+        let st = self.parts.state();
+        let node = &st.entries.get(&ino).ok_or(LocalError::Unknown)?.node;
+        Ok(identity_of(node))
+    }
+
+    /// The placeholder `id` is being deleted: trash its node. A folder must
+    /// be empty, as Cloud Files deletes a folder's contents first.
+    pub fn delete(&self, id: &Identity) -> Result<(), LocalError<E>> {
+        let found = self.find(&id.uid)?;
+        debug!(uid = %id.uid, name = found.name, "delete from the sync root");
+        if found.is_dir {
+            self.namespace.rmdir(found.parent, &found.name)?;
+        } else {
+            self.namespace.unlink(found.parent, &found.name)?;
+        }
+        Ok(())
+    }
+
+    /// The placeholder `id` is being renamed to `local_name` in the folder
+    /// `to`. `local_name` is the name on disk, escaped where Windows refuses
+    /// Drive's: it is decoded back to the Drive name. A file already there
+    /// under that name is replaced, as `MoveFileEx` with
+    /// `MOVEFILE_REPLACE_EXISTING` replaces it.
+    pub fn rename(
+        &self,
+        id: &Identity,
+        to: &Identity,
+        local_name: &str,
+    ) -> Result<(), LocalError<E>> {
+        let found = self.find(&id.uid)?;
+        let new_parent = self.find(&to.uid)?.ino;
+        let new_name = Platform::Windows.decode(local_name);
+        debug!(uid = %id.uid, from = found.name, to = new_name, "rename in the sync root");
+        self.namespace.rename(
+            found.parent,
+            &found.name,
+            new_parent,
+            &new_name,
+            RenameFlags::default(),
+        )?;
+        Ok(())
+    }
+
+    /// The hydrated file of placeholder `id` changed on disk: queue `source`,
+    /// its closed content, as the next revision. The revision `id` names is
+    /// the base, so a file changed on Drive since it was hydrated becomes a
+    /// conflict copy rather than being overwritten.
+    pub fn commit(&self, id: &Identity, source: &Path) -> Result<(), LocalError<E>> {
+        let found = self.find(&id.uid)?;
+        let base = LocalBase {
+            mtime: id.mtime,
+            size: id.size,
+            revision_id: id.revision.clone(),
+        };
+        self.files.commit_whole_file(found.ino, source, base)?;
+        Ok(())
+    }
+
+    /// A new folder `local_name` appeared in the folder `parent`. Returns the
+    /// identity its placeholder carries.
+    pub fn create_folder(
+        &self,
+        parent: &Identity,
+        local_name: &str,
+    ) -> Result<Identity, LocalError<E>> {
+        let parent = self.find(&parent.uid)?.ino;
+        let made = self
+            .namespace
+            .mkdir(parent, &Platform::Windows.decode(local_name))?;
+        self.identity(made.ino)
+    }
+
+    /// A new file `local_name` appeared in the folder `parent`, with the
+    /// content of `source`. Returns the identity its placeholder carries.
+    pub fn create_file(
+        &self,
+        parent: &Identity,
+        local_name: &str,
+        source: &Path,
+    ) -> Result<Identity, LocalError<E>> {
+        let parent = self.find(&parent.uid)?.ino;
+        let made = self
+            .namespace
+            .create(parent, &Platform::Windows.decode(local_name))?;
+        // The create opens the new file for writing, as `open(O_CREAT)` does.
+        // Closed with nothing written, it commits nothing.
+        self.files.release(made.ino, made.fh)?;
+        let empty = identity_of(&made.node);
+        self.files.commit_whole_file(
+            made.ino,
+            source,
+            LocalBase {
+                mtime: empty.mtime,
+                size: empty.size,
+                revision_id: empty.revision,
+            },
+        )?;
+        self.identity(made.ino)
+    }
+}
+
+fn identity_of(node: &Node) -> Identity {
+    Identity {
+        uid: node.uid.clone(),
+        mtime: node.modification_time,
+        size: if node.is_folder() { 0 } else { node_size(node) },
+        revision: node_revision_id(node),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Placeholder;
+    use crate::test_support::Fixture;
+    use pdfs_vfs::headless::{HostError, LocalHost};
+
+    struct Root {
+        f: Fixture,
+        local: Local<LocalHost>,
+        host: LocalHost,
+    }
+
+    fn root() -> Root {
+        let f = Fixture::new();
+        let parts = f.provider.parts().clone();
+        let host = LocalHost::new(parts.tree.clone(), parts.db.clone(), parts.cache.clone());
+        let local = Local::new(parts, host.clone());
+        Root { f, local, host }
+    }
+
+    impl Root {
+        fn listed(&self, folder: &Identity) -> Vec<Placeholder> {
+            let mut items = self.f.provider.placeholders(&folder.uid).unwrap().items;
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+            items
+        }
+
+        fn item(&self, folder: &Identity, name: &str) -> Identity {
+            self.listed(folder)
+                .into_iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("{name} is not listed"))
+                .identity
+        }
+
+        /// The Drive names the tree holds under `folder`, sorted.
+        fn tree_names(&self, folder: &Identity) -> Vec<String> {
+            let st = self.f.provider.parts().state();
+            let ino = st.by_uid[&folder.uid];
+            let mut names: Vec<String> = st
+                .children
+                .get(&ino)
+                .into_iter()
+                .flatten()
+                .filter_map(|kid| st.entries.get(kid))
+                .filter(|e| !e.unlinked)
+                .map(|e| e.node.name.clone())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// The host keeps a trash in the tree only, so a listing after it would
+    /// bring the item back from the fake Drive: every identity is taken
+    /// before the first change.
+    #[test]
+    fn a_listed_file_and_an_emptied_folder_are_deleted() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        let docs = r.item(&top, "docs");
+        let b = r.item(&docs, "b.txt");
+        r.local.delete(&a).unwrap();
+        assert!(!r.tree_names(&top).contains(&"a.txt".to_string()));
+        assert!(matches!(
+            r.local.delete(&docs),
+            Err(LocalError::Namespace(NamespaceError::NotEmpty))
+        ));
+        r.local.delete(&b).unwrap();
+        r.local.delete(&docs).unwrap();
+        assert_eq!(r.tree_names(&top), ["big.bin", "what?.txt"]);
+    }
+
+    #[test]
+    fn a_rename_takes_the_drive_name_behind_a_windows_escape() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let docs = r.item(&top, "docs");
+        r.listed(&docs);
+        // The escaped name a placeholder shows renames to the name Drive
+        // allows, and the node keeps its uid.
+        let a = r.item(&top, "a.txt");
+        r.local.rename(&a, &docs, "really？.txt").unwrap();
+        assert_eq!(r.tree_names(&docs), ["b.txt", "really?.txt"]);
+        let st = r.f.provider.parts().state();
+        assert_eq!(st.entries[&st.by_uid[&a.uid]].node.name, "really?.txt");
+    }
+
+    #[test]
+    fn a_rename_over_an_existing_file_replaces_it() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        r.local.rename(&a, &top, "big.bin").unwrap();
+        assert_eq!(r.tree_names(&top), ["big.bin", "docs", "what?.txt"]);
+        let st = r.f.provider.parts().state();
+        let shown = st.by_uid.get(&a.uid).copied();
+        assert_eq!(
+            shown
+                .map(|ino| st.entries[&ino].node.name.clone())
+                .as_deref(),
+            Some("big.bin")
+        );
+    }
+
+    #[test]
+    fn an_edited_file_commits_its_content_on_the_revision_it_was_hydrated_from() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        assert!(
+            a.revision.is_some(),
+            "a listed file carries its revision id"
+        );
+        let edited = r.f.dir.0.join("edited");
+        std::fs::write(&edited, b"alpha, edited").unwrap();
+        r.local.commit(&a, &edited).unwrap();
+        assert_eq!(
+            r.host.committed(&a.uid).as_deref(),
+            Some(&b"alpha, edited"[..])
+        );
+        let st = r.f.provider.parts().state();
+        assert_eq!(node_size(&st.entries[&st.by_uid[&a.uid]].node), 13);
+    }
+
+    #[test]
+    fn new_files_and_folders_get_placeholder_identities() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        // Windows lists a folder before anything can be made in it.
+        r.listed(&top);
+        let made = r.local.create_folder(&top, "new？").unwrap();
+        assert_eq!(made.size, 0);
+        let source = r.f.dir.0.join("source");
+        std::fs::write(&source, b"fresh").unwrap();
+        let file = r.local.create_file(&made, "n.txt", &source).unwrap();
+        assert_eq!(file.size, 5);
+        assert_eq!(r.host.committed(&file.uid).as_deref(), Some(&b"fresh"[..]));
+        assert!(r.tree_names(&top).contains(&"new?".to_string()));
+        assert_eq!(r.tree_names(&made), ["n.txt"]);
+        // Its identity finds it again, as the next callback would.
+        r.local.delete(&file).unwrap();
+        assert!(r.tree_names(&made).is_empty());
+    }
+
+    #[test]
+    fn an_identity_the_tree_never_listed_is_unknown() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let docs = r.item(&top, "docs");
+        // `docs` was never listed, so the tree has nothing under it.
+        let stranger = Identity {
+            uid: NodeUid::new(
+                proton_drive_rs::proton_sdk::ids::VolumeId::from("vol"),
+                proton_drive_rs::proton_sdk::ids::LinkId::from("nope"),
+            ),
+            ..docs
+        };
+        assert!(matches!(
+            r.local.delete(&stranger),
+            Err(LocalError::<HostError>::Unknown)
+        ));
+    }
+}

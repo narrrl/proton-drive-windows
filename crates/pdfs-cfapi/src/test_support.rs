@@ -77,12 +77,11 @@ impl Fixture {
             .block_on(DriveApi::get_node(&client, &root))
             .unwrap()
             .expect("the root exists");
-        db.upsert_node(&node).unwrap();
         let cache = Arc::new(
             ContentCache::open(dir.0.join("content"), dir.0.join("pins"), 0, db.clone()).unwrap(),
         );
         let provider = Provider::standalone(
-            root,
+            node,
             Arc::new(client.clone()),
             db,
             cache,
