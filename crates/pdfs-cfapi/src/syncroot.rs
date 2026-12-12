@@ -61,10 +61,6 @@ pub const PROVIDER_ID: GUID = GUID::from_u128(0x6c1f5a52_9a5e_4c1b_8d7e_2f8e4b1c
 /// The most bytes one `TRANSFER_DATA` carries.
 const TRANSFER_CHUNK: u64 = 4 << 20;
 
-/// Cloud Files moves data in units of this many bytes, except at the end of a
-/// file.
-const TRANSFER_ALIGN: u64 = 4096;
-
 /// Seconds from 1601-01-01, where `FILETIME` counts from, to the Unix epoch.
 const EPOCH_AS_FILETIME_SECS: i64 = 11_644_473_600;
 
@@ -391,21 +387,29 @@ unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost, L>(
     let info = unsafe { &*info };
     let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
     let fetch = unsafe { (*params).Anonymous.FetchData };
-    let offset = fetch.RequiredFileOffset.max(0) as u64;
-    let wanted = fetch.RequiredLength.max(0) as u64;
-    tracing::debug!(offset, wanted, "FETCH_DATA");
     let Some(id) = (unsafe { identity_of(info) }) else {
+        let offset = fetch.RequiredFileOffset.max(0) as u64;
+        let wanted = fetch.RequiredLength.max(0) as u64;
         transfer_data(info, offset, wanted, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
         return;
     };
-    // Whole units, or up to the end of the file.
-    let end = (offset + wanted)
-        .div_ceil(TRANSFER_ALIGN)
-        .saturating_mul(TRANSFER_ALIGN)
-        .min(id.size);
-    let mut at = offset;
+    let plan = crate::fetch::plan(
+        fetch.RequiredFileOffset,
+        fetch.RequiredLength,
+        fetch.OptionalFileOffset,
+        fetch.OptionalLength,
+        id.size,
+    );
+    tracing::debug!(?plan, "FETCH_DATA");
+    let end = plan.end;
+    let mut at = plan.start;
     while at < end {
-        let len = TRANSFER_CHUNK.min(end - at);
+        // Past the required range only what is on offer is left: a failure
+        // there stops quietly, and Windows asks again for what it needs.
+        let optional = at >= plan.required_end;
+        // A chunk stays on one side of the required end.
+        let stop = if optional { end } else { plan.required_end };
+        let len = TRANSFER_CHUNK.min(stop - at);
         let read = catch_unwind(AssertUnwindSafe(|| context.provider.data(&id, at, len)));
         if context.take_cancel(info.TransferKey) {
             tracing::debug!(at, "a cancelled fetch stops");
@@ -418,17 +422,30 @@ unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost, L>(
                 }
                 at += len;
             }
+            _ if optional => return,
             Ok(Ok(bytes)) => {
                 warn!(got = bytes.len(), len, "a read came back short");
-                transfer_data(info, at, end - at, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                transfer_data(
+                    info,
+                    at,
+                    plan.required_end - at,
+                    None,
+                    STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                );
                 return;
             }
             Ok(Err(error)) => {
-                transfer_data(info, at, end - at, None, read_status(error));
+                transfer_data(info, at, plan.required_end - at, None, read_status(error));
                 return;
             }
             Err(_) => {
-                transfer_data(info, at, end - at, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                transfer_data(
+                    info,
+                    at,
+                    plan.required_end - at,
+                    None,
+                    STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                );
                 return;
             }
         }

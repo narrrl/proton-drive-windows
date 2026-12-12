@@ -17,6 +17,7 @@
 //! and hydrate from a fake Drive, and take local changes. The daemon host
 //! comes in step 8.
 
+pub mod fetch;
 pub mod host;
 pub mod identity;
 pub mod local;
