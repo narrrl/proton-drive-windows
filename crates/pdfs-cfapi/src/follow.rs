@@ -120,8 +120,19 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
             if std::fs::symlink_metadata(&from).is_err() {
                 return Ok(());
             }
+            // A rename takes a placeholder out of sync, even ours: put back
+            // what it was, or the watch would take it for a local edit.
+            let was_in_sync = matches!(
+                open(&from).map(|handle| placeholder_state(&handle)),
+                Ok(Ok(Some((true, _))))
+            );
             std::fs::rename(&from, &to)
-                .map_err(|error| format!("moving {} failed: {error}", from.display()))
+                .map_err(|error| format!("moving {} failed: {error}", from.display()))?;
+            if was_in_sync {
+                mark_in_sync(&to)
+                    .map_err(|error| format!("marking {} in sync failed: {error}", to.display()))?;
+            }
+            Ok(())
         }
         Change::Remove { path } => remove(&at(root, path)),
     }
@@ -195,6 +206,19 @@ fn update(
             None,
             flags,
             None,
+            None,
+        )
+    }
+}
+
+fn mark_in_sync(path: &Path) -> windows::core::Result<()> {
+    let handle = open(path)?;
+    // SAFETY: the handle is open for the call.
+    unsafe {
+        CfSetInSyncState(
+            handle.0,
+            CF_IN_SYNC_STATE_IN_SYNC,
+            CF_SET_IN_SYNC_FLAG_NONE,
             None,
         )
     }
