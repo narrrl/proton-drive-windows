@@ -62,3 +62,16 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --all-features -- --nocapture
+
+      # With no session stored, the host says how to sign in. This reads
+      # Credential Manager through the keyring store, as a real start does.
+      - name: Host without a session
+        shell: pwsh
+        env:
+          PDFS_INSTANCE: ci
+        run: |
+          $out = cargo run -q -p pdfs-host -- --root "$env:RUNNER_TEMP\root" 2>&1 | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -eq 0) { throw "pdfs-host started without a session" }
+          if ($out -notmatch 'pdfs-host login') { throw "pdfs-host did not say how to sign in" }
+          exit 0
