@@ -25,6 +25,9 @@ pub mod follow;
 pub mod host;
 pub mod identity;
 pub mod local;
+pub mod pin;
+#[cfg(windows)]
+pub mod pinning;
 pub mod provider;
 pub mod remote;
 #[cfg(windows)]

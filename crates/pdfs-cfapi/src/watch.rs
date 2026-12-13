@@ -38,16 +38,17 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    ReadDirectoryChangesW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::CancelIoEx;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::{Identity, MAX_LEN};
 use crate::local::{Local, LocalError, Refusal, below_root};
+use crate::pinning::Pins;
 use crate::syncroot::{ChangeHost, wide};
 
 /// How long a path has to stay quiet before it is settled.
@@ -127,7 +128,7 @@ pub(crate) fn placeholder_state(
 }
 
 /// Settle one changed path.
-fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
+fn settle<L: ChangeHost>(local: &Local<L>, pins: &Pins, root: &str, path: &Path) -> Settled {
     let Some(mut names) = below_root(root, &path.to_string_lossy()) else {
         debug!(path = %path.display(), "a change outside the sync root");
         return Settled::Done;
@@ -161,7 +162,12 @@ fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
     };
     match state {
         Some((true, _)) => {
-            debug!(path = %path.display(), "a changed placeholder is in sync");
+            // A placeholder in sync changes for its pin state, or for an
+            // update of ours.
+            drop(handle);
+            if let Err(error) = pins.apply(path) {
+                warn!(path = %path.display(), %error, "applying a pin state failed");
+            }
             Settled::Done
         }
         Some((false, _)) if metadata.is_dir() => Settled::Done,
@@ -199,7 +205,7 @@ fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
                     convert(&handle, &id, path);
                     drop(handle);
                     if metadata.is_dir() {
-                        settle_contents(local, root, path);
+                        settle_contents(local, pins, root, path);
                     }
                     Settled::Done
                 }
@@ -210,13 +216,13 @@ fn settle<L: ChangeHost>(local: &Local<L>, root: &str, path: &Path) -> Settled {
 }
 
 /// Settle what a new folder already holds, folders before their contents.
-fn settle_contents<L: ChangeHost>(local: &Local<L>, root: &str, folder: &Path) {
+fn settle_contents<L: ChangeHost>(local: &Local<L>, pins: &Pins, root: &str, folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
         // A file still being written in it gets its own event when closed.
-        let _ = settle(local, root, &entry.path());
+        let _ = settle(local, pins, root, &entry.path());
     }
 }
 
@@ -288,6 +294,7 @@ impl Watch {
         path: &Path,
         root: String,
         local: Arc<Local<L>>,
+        pins: Pins,
     ) -> windows::core::Result<Watch>
     where
         L::E: Send,
@@ -321,7 +328,7 @@ impl Watch {
         };
         let settler = std::thread::Builder::new()
             .name("cfapi-settle".into())
-            .spawn(move || settle_changes(&local, &root, arrivals))
+            .spawn(move || settle_changes(&local, &pins, &root, arrivals))
             .expect("spawn the settle thread");
         Ok(Watch {
             directory,
@@ -364,6 +371,7 @@ fn read_changes(directory: &Owned, base: &Path, stop: &AtomicBool, changed: mpsc
                 FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
                     | FILE_NOTIFY_CHANGE_SIZE,
                 Some(&mut returned),
                 None,
@@ -412,7 +420,12 @@ fn read_changes(directory: &Owned, base: &Path, stop: &AtomicBool, changed: mpsc
 
 /// Settle each path once it has been quiet, until the reader stops. What is
 /// still waiting then is left: its next write brings it back.
-fn settle_changes<L: ChangeHost>(local: &Local<L>, root: &str, arrivals: mpsc::Receiver<PathBuf>) {
+fn settle_changes<L: ChangeHost>(
+    local: &Local<L>,
+    pins: &Pins,
+    root: &str,
+    arrivals: mpsc::Receiver<PathBuf>,
+) {
     let mut due: HashMap<PathBuf, Instant> = HashMap::new();
     loop {
         let wait = due.values().min().map_or(Duration::from_secs(3600), |at| {
@@ -436,7 +449,7 @@ fn settle_changes<L: ChangeHost>(local: &Local<L>, root: &str, arrivals: mpsc::R
         ready.sort_by_key(|path| path.components().count());
         for path in ready {
             due.remove(&path);
-            if let Settled::Retry = settle(local, root, &path) {
+            if let Settled::Retry = settle(local, pins, root, &path) {
                 due.insert(path, Instant::now() + RETRY);
             }
         }

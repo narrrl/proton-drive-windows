@@ -376,3 +376,46 @@ fn changes_on_drive_show_in_the_root() {
     list(&trip);
     assert_eq!(fetch(&trip.join("day1.txt"), &out.0), b"sun");
 }
+
+/// Whether every byte of the file at `path` is on disk: a placeholder that
+/// is not fully hydrated has its data recalled on access.
+fn hydrated(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0)
+}
+
+/// Set a pin state from another process, as Explorer's menu does:
+/// `+P` is "Always keep on this device", `-P +U` is "Free up space".
+fn attrib(flags: &[&str], path: &Path) {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["attrib".as_ref()];
+    args.extend(flags.iter().map(|f| std::ffi::OsStr::new(*f)));
+    args.push(path.as_os_str());
+    cmd(&args);
+}
+
+#[test]
+fn always_keep_hydrates_and_free_up_space_drops_the_bytes() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    let a = root.path.join("a.txt");
+    assert!(!hydrated(&a), "a listed file starts as a placeholder");
+
+    attrib(&["+P"], &a);
+    eventually("a pinned file is hydrated", || hydrated(&a));
+
+    attrib(&["-P", "+U"], &a);
+    eventually("a freed file drops its bytes", || !hydrated(&a));
+
+    // A folder Windows never listed: pinning it lists and keeps what it holds.
+    let docs = root.path.join("docs");
+    attrib(&["+P"], &docs);
+    let b = docs.join("b.txt");
+    eventually("a file in a pinned folder is hydrated", || {
+        b.exists() && hydrated(&b)
+    });
+    let out = TempDir::new("out");
+    assert_eq!(fetch(&b, &out.0), b"beta");
+}
