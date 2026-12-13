@@ -11,17 +11,22 @@
 //!
 //! What the user changes in the root (deletes, renames, new files and edits)
 //! goes to [`Local`], which maps it onto the namespace and open-file services
-//! over the tree the provider fills.
+//! over the tree the provider fills. What changes on Drive comes from
+//! [`remote::Remote`] as placeholder changes, which `follow` applies to the
+//! root.
 //!
 //! Steps 6 and 7 of the plan in proton-drive-linux's `docs/WINDOWS.md`: list
 //! and hydrate from a fake Drive, and take local changes. The daemon host
 //! comes in step 8.
 
 pub mod fetch;
+#[cfg(windows)]
+pub mod follow;
 pub mod host;
 pub mod identity;
 pub mod local;
 pub mod provider;
+pub mod remote;
 #[cfg(windows)]
 pub mod syncroot;
 #[cfg(windows)]
@@ -31,6 +36,7 @@ pub use host::StandaloneHost;
 pub use identity::Identity;
 pub use local::{Local, LocalError, Refusal, below_root};
 pub use provider::{Parts, Placeholder, Population, Provider};
+pub use remote::{Change, Remote};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
