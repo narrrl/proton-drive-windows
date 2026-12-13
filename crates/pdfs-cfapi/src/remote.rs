@@ -109,6 +109,18 @@ pub enum RemoteError {
     Apply(String),
 }
 
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoteError::Drive(error) => write!(f, "Drive could not be read: {error}"),
+            RemoteError::Store(error) => write!(f, "the store failed: {error}"),
+            RemoteError::Apply(error) => write!(f, "a change could not be applied: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RemoteError {}
+
 /// The Windows name of the child `uid` of folder `parent`, as a listing of
 /// that folder shows it.
 fn local_name(st: &State, parent: u64, uid: &NodeUid) -> Option<String> {

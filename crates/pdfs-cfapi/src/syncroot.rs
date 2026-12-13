@@ -74,7 +74,7 @@ fn filetime(unix_secs: i64) -> i64 {
 }
 
 /// Make `path`, an existing empty folder, a sync root whose own identity is
-/// `root`.
+/// `root`; or register again a folder that already is one.
 pub fn register(
     path: &Path,
     provider_name: &str,
@@ -101,14 +101,24 @@ pub fn register(
     policies.Hydration.Primary = CF_HYDRATION_POLICY_PROGRESSIVE;
     policies.Population.Primary = CF_POPULATION_POLICY_FULL;
     // SAFETY: the pointers are to live locals.
-    unsafe {
+    let first = unsafe {
         CfRegisterSyncRoot(
             PCWSTR(path.as_ptr()),
             &registration,
             &policies,
             CF_REGISTER_FLAG_NONE,
         )
-    }
+    };
+    // A root registered at an earlier start takes the registration again,
+    // keeping its placeholders.
+    first.or_else(|_| unsafe {
+        CfRegisterSyncRoot(
+            PCWSTR(path.as_ptr()),
+            &registration,
+            &policies,
+            CF_REGISTER_FLAG_UPDATE,
+        )
+    })
 }
 
 /// Turn the sync root at `path` back into a plain folder.

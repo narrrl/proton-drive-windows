@@ -1,0 +1,29 @@
+[package]
+name = "pdfs-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "The per-user Windows process that serves the Proton Drive sync root"
+
+[[bin]]
+name = "pdfs-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+pdfs-core.workspace = true
+proton-drive-rs.workspace = true
+rpassword.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+pdfs-cfapi = { path = "../pdfs-cfapi" }
+pdfs-drive.workspace = true
+pdfs-store.workspace = true
+pdfs-vfs.workspace = true
+windows.workspace = true
