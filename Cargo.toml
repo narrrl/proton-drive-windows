@@ -11,10 +11,10 @@ repository = "https://github.com/narrrl/proton-drive-windows"
 
 [workspace.dependencies]
 # The shared services.
-pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-drive-host" }
-pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-drive-host" }
-pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-drive-host" }
-pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "feat/vfs-drive-host" }
+pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
+pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
 proton-drive-rs = "0.15.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 parking_lot = "0.12"
