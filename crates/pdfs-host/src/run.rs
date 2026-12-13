@@ -36,7 +36,30 @@ fn default_root() -> Result<PathBuf> {
     Ok(PathBuf::from(profile).join(PROVIDER_NAME))
 }
 
+/// Where the root last served is recorded, for `unregister`.
+fn recorded_root(dirs: &AppDirs) -> PathBuf {
+    dirs.state_dir().join("sync-root.txt")
+}
+
+/// Turn the sync root back into a plain folder. Placeholders whose bytes
+/// were never fetched stay as they are, and open as errors.
+pub fn unregister(dirs: &AppDirs) -> Result<()> {
+    let record = recorded_root(dirs);
+    let path = match std::fs::read_to_string(&record) {
+        Ok(path) => PathBuf::from(path.trim()),
+        Err(_) => default_root()?,
+    };
+    match syncroot::unregister(&path) {
+        Ok(()) => println!("{} is no longer a sync root.", path.display()),
+        Err(error) => println!("{} was not a sync root: {error}", path.display()),
+    }
+    let _ = std::fs::remove_file(record);
+    Ok(())
+}
+
 pub fn run(dirs: &AppDirs, root: Option<PathBuf>) -> Result<()> {
+    // Made first, so a `stop` that comes while the host starts is not lost.
+    let stop = crate::single::StopSignal::new()?;
     let path = match root {
         Some(path) => path,
         None => default_root()?,
@@ -82,6 +105,10 @@ pub fn run(dirs: &AppDirs, root: Option<PathBuf>) -> Result<()> {
     )
     .with_context(|| format!("register the sync root {}", path.display()))?;
 
+    if let Err(error) = std::fs::write(recorded_root(dirs), path.display().to_string()) {
+        warn!(%error, "the sync root's place could not be recorded");
+    }
+
     let parts = provider.parts();
     let host = DriveHost::new(
         drive.clone(),
@@ -112,9 +139,23 @@ pub fn run(dirs: &AppDirs, root: Option<PathBuf>) -> Result<()> {
     let follow = Follow::start(&path, remote, FOLLOW_EVERY);
     info!(root = %path.display(), "serving the sync root");
 
-    rt.block_on(tokio::signal::ctrl_c())
-        .context("wait for the end")?;
-    info!("stopping");
+    let (ended, end) = std::sync::mpsc::channel::<&str>();
+    {
+        let ended = ended.clone();
+        std::thread::Builder::new()
+            .name("stop".into())
+            .spawn(move || {
+                stop.wait();
+                let _ = ended.send("asked to stop");
+            })?;
+    }
+    rt.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = ended.send("Ctrl+C");
+        }
+    });
+    let why = end.recv().unwrap_or("the end");
+    info!(why, "stopping");
     drop(control);
     drop(follow);
     drop(connection);

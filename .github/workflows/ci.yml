@@ -75,3 +75,69 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "pdfs-host started without a session" }
           if ($out -notmatch 'pdfs-host login') { throw "pdfs-host did not say how to sign in" }
           exit 0
+
+  # The installer: build the MSI, install it for this user, check what it
+  # put in place, and check that an uninstall takes all of it away again.
+  msi:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: '1.99'
+          cache: false
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: WiX
+        run: dotnet tool install --global wix --version 6.0.2
+
+      - name: Build the MSI
+        shell: pwsh
+        run: ./packaging/build-msi.ps1
+
+      - name: Install, check, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Resolve-Path target\pdfs-host.msi).Path
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Proton Drive (pdfs)'
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList "/i `"$msi`" /qn PDFS_NO_START=1 /l*v install.log"
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 60; throw "install failed: $($p.ExitCode)" }
+          foreach ($exe in 'pdfs-host.exe', 'pdfs-hostw.exe') {
+            if (-not (Test-Path (Join-Path $dir $exe))) { throw "$exe is not installed" }
+          }
+          $start = (Get-ItemProperty $run).'Proton Drive (pdfs)'
+          if ($start -notlike '*pdfs-hostw.exe*') { throw "no start at sign-in: $start" }
+          foreach ($link in 'Proton Drive.lnk', 'Proton Drive sign-in.lnk') {
+            if (-not (Test-Path (Join-Path $menu $link))) { throw "no Start menu entry $link" }
+          }
+
+          # Nobody has signed in: the console says the host is not running,
+          # and the windowless host ends and says why in its log.
+          $out = & (Join-Path $dir 'pdfs-host.exe') status 2>&1 | Out-String
+          if ($out -notmatch 'not running') { throw "status: $out" }
+          $p = Start-Process (Join-Path $dir 'pdfs-hostw.exe') -Wait -PassThru
+          $log = Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter host.log -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $log) { throw 'the windowless host wrote no log' }
+          if ((Get-Content $log.FullName -Raw) -notmatch 'pdfs-host login') { throw 'the log does not say to sign in' }
+
+          $p = Start-Process msiexec -Wait -PassThru -ArgumentList "/x `"$msi`" /qn /l*v uninstall.log"
+          if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 60; throw "uninstall failed: $($p.ExitCode)" }
+          if (Test-Path $dir) { throw 'the install folder is left behind' }
+          # On a clean runner the uninstall removes the Run key itself.
+          if ((Get-ItemProperty $run -ErrorAction SilentlyContinue).'Proton Drive (pdfs)') { throw 'the start at sign-in is left behind' }
+          if (Test-Path (Join-Path $menu 'Proton Drive.lnk')) { throw 'a Start menu entry is left behind' }
+          if (-not (Select-String -Path uninstall.log -Pattern 'Doing action: UnregisterRoot' -Quiet)) { throw 'the uninstall did not unregister the sync root' }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfs-host-msi
+          path: target/pdfs-host.msi
