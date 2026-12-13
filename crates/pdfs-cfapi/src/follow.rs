@@ -27,6 +27,7 @@ use windows::Win32::Storage::CloudFilters::*;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::Identity;
+use crate::pinning::{Pins, Populate};
 use crate::provider::Placeholder;
 use crate::remote::{Change, RefreshAction, Remote, refresh_action};
 use crate::syncroot::{create_info, fs_metadata, wide};
@@ -47,6 +48,7 @@ impl Follow {
         every: Duration,
     ) -> Follow {
         let stop = Arc::new(AtomicBool::new(false));
+        let pins = Pins::new(root, populate(remote.provider().clone()));
         let root = root.to_path_buf();
         let thread = {
             let stop = stop.clone();
@@ -54,7 +56,12 @@ impl Follow {
                 .name("cfapi-follow".into())
                 .spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
-                        match remote.poll(&mut |change| apply(&root, change)) {
+                        let applied = remote.poll(&mut |change| {
+                            apply(&root, change)?;
+                            keep_pinned(&root, &pins, change);
+                            Ok(())
+                        });
+                        match applied {
                             Ok(0) => {}
                             Ok(applied) => debug!(applied, "applied changes from Drive"),
                             Err(error) => warn!(?error, "following Drive's changes stopped short"),
@@ -78,6 +85,31 @@ impl Drop for Follow {
             thread.thread().unpark();
             let _ = thread.join();
         }
+    }
+}
+
+/// What a folder holds, read through `provider`, for a pinned folder
+/// Windows has not listed.
+pub fn populate<H: ReadsHost + ListingsHost + Send + Sync + 'static>(
+    provider: Arc<crate::Provider<H>>,
+) -> Populate {
+    Arc::new(move |folder: &Identity| {
+        provider
+            .placeholders(&folder.uid)
+            .ok()
+            .map(|population| population.items)
+    })
+}
+
+/// Hydrate what a change made or refreshed under a pinned folder.
+fn keep_pinned(root: &Path, pins: &Pins, change: &Change) {
+    let path = match change {
+        Change::Create { folder, item } => at(root, folder).join(&item.name),
+        Change::Refresh { path, .. } | Change::Move { to: path, .. } => at(root, path),
+        Change::Remove { .. } => return,
+    };
+    if let Err(error) = pins.apply(&path) {
+        warn!(path = %path.display(), %error, "keeping a pinned item failed");
     }
 }
 
@@ -140,7 +172,7 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
 
 /// Make the placeholder `item` in `folder`, unless it is there already. A
 /// folder not on disk is left: Windows lists it when it is opened.
-fn create(folder: &Path, item: &Placeholder) -> Result<(), String> {
+pub(crate) fn create(folder: &Path, item: &Placeholder) -> Result<(), String> {
     if !folder.is_dir() || std::fs::symlink_metadata(folder.join(&item.name)).is_ok() {
         return Ok(());
     }

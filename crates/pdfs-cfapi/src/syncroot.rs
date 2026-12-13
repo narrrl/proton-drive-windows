@@ -52,6 +52,7 @@ use windows::core::{GUID, PCWSTR};
 
 use crate::identity::Identity;
 use crate::local::{Local, LocalError, Refusal, below_root};
+use crate::pinning::Pins;
 use crate::provider::{Placeholder, Provider};
 use crate::watch::Watch;
 
@@ -204,7 +205,13 @@ pub fn connect<H: ReadsHost + ListingsHost, L: ChangeHost + Send + Sync + 'stati
 where
     L::E: Send,
 {
-    let watch = Watch::start(path, canonical(path), local.clone())?;
+    // The watch names paths below the canonical root, so the pins walk up
+    // to that.
+    let pins = Pins::new(
+        Path::new(&canonical(path)),
+        crate::follow::populate(provider.clone()),
+    );
+    let watch = Watch::start(path, canonical(path), local.clone(), pins)?;
     let root = canonical(path);
     let path = wide(path);
     let table = Box::new([

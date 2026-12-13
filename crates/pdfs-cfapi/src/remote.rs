@@ -175,6 +175,11 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         })
     }
 
+    /// The provider whose root this follows.
+    pub fn provider(&self) -> &Arc<Provider<H>> {
+        &self.provider
+    }
+
     /// Read what changed on Drive since the last poll, and hand what the
     /// root has to show for each event to `apply`, in order. An event is
     /// acknowledged once all its changes are applied; the first that fails
