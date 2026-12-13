@@ -94,6 +94,11 @@ pub fn run(dirs: &AppDirs, root: Option<PathBuf>) -> Result<()> {
         rt.handle().clone(),
     ));
     let root_uid = provider.root().clone();
+    let restored = provider.restore();
+    info!(
+        restored,
+        "folders listed at an earlier start are known again"
+    );
 
     std::fs::create_dir_all(&path)
         .with_context(|| format!("make the sync root {}", path.display()))?;

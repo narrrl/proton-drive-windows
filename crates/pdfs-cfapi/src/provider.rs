@@ -159,6 +159,45 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
             .map(|node| st.intern(parent, (*node).clone()))
             .collect();
         st.children.insert(parent, inos);
+        // Recorded in the store, so a later start knows Windows has listed
+        // this folder and does not ask again ([`Provider::restore`]).
+        st.record_listed(folder.clone());
+    }
+
+    /// Put back into the tree what Windows has listed before, from the store,
+    /// before the root is connected again. With full population Windows does
+    /// not list a folder twice, so without this every placeholder made at an
+    /// earlier start would be unknown: its changes refused, and Drive's
+    /// changes under it left out. Reads only the store, so it works offline.
+    /// Returns how many folders it put back.
+    pub fn restore(&self) -> usize {
+        let mut folders = vec![self.root.clone()];
+        let mut restored = 0;
+        while let Some(folder) = folders.pop() {
+            let nodes = match self.parts.db.children_if_listed(&folder) {
+                Ok(Some(nodes)) => nodes,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(%folder, %error, "a listed folder could not be read from the store");
+                    continue;
+                }
+            };
+            let listing = Listing::new(
+                Platform::Windows,
+                nodes.iter().map(|n| (n.uid.clone(), n.name.clone())),
+            );
+            let by_uid: HashMap<&NodeUid, &Node> = nodes.iter().map(|n| (&n.uid, n)).collect();
+            self.remember(&folder, &listing, &by_uid);
+            restored += 1;
+            folders.extend(
+                listing
+                    .shown()
+                    .filter_map(|(uid, _, _)| by_uid.get(uid))
+                    .filter(|node| matches!(node.kind, NodeKind::Folder))
+                    .map(|node| node.uid.clone()),
+            );
+        }
+        restored
     }
 
     /// Bytes `[offset, offset + len)` of the revision `id` names. Blocks, as
@@ -233,6 +272,13 @@ pub(crate) fn placeholder(node: &Node, local: &str) -> Placeholder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use pdfs_drive::DriveApi;
+    use proton_drive_rs::proton_sdk::ids::NodeUid;
+
+    use super::Provider;
+    use crate::host::StandaloneHost;
     use crate::test_support::Fixture;
 
     #[test]
@@ -254,6 +300,47 @@ mod tests {
                 ("what？.txt", false, 3),
             ]
         );
+    }
+
+    #[test]
+    fn a_new_start_knows_the_folders_windows_listed_before() {
+        let f = Fixture::new();
+        let root = f.provider.root().clone();
+        let items = f.provider.placeholders(&root).unwrap().items;
+        let docs = items.iter().find(|p| p.name == "docs").unwrap();
+        let docs = docs.identity.uid.clone();
+        let again = || {
+            let node =
+                f.rt.block_on(DriveApi::get_node(&f.client, &root))
+                    .unwrap()
+                    .unwrap();
+            let parts = f.provider.parts();
+            Provider::standalone(
+                node,
+                Arc::new(f.client.clone()),
+                parts.db.clone(),
+                parts.cache.clone(),
+                f.rt.handle().clone(),
+            )
+        };
+        let known = |p: &Provider<StandaloneHost>, uid: &NodeUid| {
+            let st = p.parts().state();
+            st.by_uid.get(uid).map(|ino| st.children.contains_key(ino))
+        };
+
+        // Only the root was listed: its items are known, docs is not listed.
+        let second = again();
+        assert_eq!(second.restore(), 1);
+        assert_eq!(known(&second, &root), Some(true));
+        assert_eq!(known(&second, &docs), Some(false));
+
+        // Once docs is listed too, the next start knows what it holds.
+        second.placeholders(&docs).unwrap();
+        let third = again();
+        assert_eq!(third.restore(), 2);
+        assert_eq!(known(&third, &docs), Some(true));
+        let b = f.drive.lookup("docs/b.txt").unwrap();
+        assert!(third.parts().state().by_uid.contains_key(&b));
     }
 
     #[test]
