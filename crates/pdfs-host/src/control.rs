@@ -1,0 +1,390 @@
+//! The control pipe: the same line-delimited JSON requests the Linux daemon
+//! takes on its Unix socket, from `pdfs-host status`, `pin`, `unpin` and
+//! `pins`. Requests the host cannot serve yet are answered with an error.
+//!
+//! The pipe takes no remote clients, and its first instance must be ours, so
+//! no other process can listen in its place. The default security of a pipe
+//! lets only its creator, the administrators and SYSTEM write to it.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::FromRawHandle as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+use anyhow::{Context as _, Result};
+use pdfs_cfapi::pin::Pin as PinState;
+use pdfs_cfapi::pinning::Pins;
+use pdfs_cfapi::{Provider, StandaloneHost};
+use pdfs_core::control::{Request, Response};
+use pdfs_vfs::drain::DrainHost as _;
+use pdfs_vfs::standalone::DriveHost;
+use tracing::{debug, warn};
+use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows::core::PCWSTR;
+
+/// What a request reaches.
+pub struct Served {
+    pub username: String,
+    pub root: PathBuf,
+    pub provider: Arc<Provider<StandaloneHost>>,
+    pub host: DriveHost,
+    pub pins: Pins,
+}
+
+/// The pipe's listener; stopped on drop.
+pub struct Control {
+    pipe: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn create(pipe: &Path, first: bool) -> windows::core::Result<HANDLE> {
+    let name: Vec<u16> = pipe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut access = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0);
+    if first {
+        access |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            access,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            64 << 10,
+            64 << 10,
+            0,
+            None,
+        )
+    };
+    if handle.is_invalid() {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(handle)
+}
+
+impl Control {
+    pub fn start(pipe: PathBuf, served: Served) -> Result<Control> {
+        // A handle is no `Send`; the listener takes it as a number.
+        let first = create(&pipe, true)
+            .with_context(|| format!("listen on {}", pipe.display()))?
+            .0 as usize;
+        let stop = Arc::new(AtomicBool::new(false));
+        let served = Arc::new(served);
+        let thread = {
+            let (stop, pipe) = (stop.clone(), pipe.clone());
+            std::thread::Builder::new()
+                .name("control".into())
+                .spawn(move || listen(&pipe, HANDLE(first as *mut c_void), &stop, served))?
+        };
+        Ok(Control {
+            pipe,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wake the listener out of its wait for a client.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.pipe);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn listen(pipe: &Path, first: HANDLE, stop: &AtomicBool, served: Arc<Served>) {
+    let mut next = Some(first);
+    loop {
+        let handle = match next.take().map_or_else(|| create(pipe, false), Ok) {
+            Ok(handle) => handle,
+            Err(error) => {
+                warn!(%error, "the control pipe cannot take another client");
+                return;
+            }
+        };
+        // SAFETY: the handle is a pipe instance of ours; no overlapped I/O.
+        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        // SAFETY: the handle is ours; the file closes it.
+        let stream = unsafe { File::from_raw_handle(handle.0) };
+        if let Err(error) = connected
+            && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+        {
+            warn!(%error, "a control client could not connect");
+            continue;
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let served = served.clone();
+        let _ = std::thread::Builder::new()
+            .name("control-client".into())
+            .spawn(move || serve(stream, &served));
+    }
+}
+
+fn serve(stream: File, served: &Served) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let response = match serde_json::from_str::<Request>(line.trim()) {
+        Ok(request) => {
+            debug!(?request, "control request");
+            answer(served, request)
+        }
+        Err(error) => self::error(format!("not a request: {error}")),
+    };
+    let mut stream = reader.into_inner();
+    let Ok(mut out) = serde_json::to_vec(&response) else {
+        return;
+    };
+    out.push(b'\n');
+    let _ = stream.write_all(&out).and_then(|()| stream.flush());
+}
+
+/// `path` as the CLI gave it: absolute, or below the root.
+fn below_root(served: &Served, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        served.root.join(path)
+    }
+}
+
+fn error(message: impl Into<String>) -> Response {
+    Response::Error {
+        message: message.into(),
+        kind: Default::default(),
+    }
+}
+
+pub fn answer(served: &Served, request: Request) -> Response {
+    let parts = served.provider.parts();
+    match request {
+        Request::Status => {
+            let pins = parts.cache.list_pins();
+            let queued = parts.db.pending_op_counts().unwrap_or_default();
+            Response::Status {
+                username: served.username.clone(),
+                mountpoint: served.root.display().to_string(),
+                pinned: pins.len(),
+                used: parts.cache.usage(),
+                budget: parts.cache.budget(),
+                pins,
+                online: served.host.is_online(),
+                pending_uploads: queued.uploads.max(0) as u64,
+                pending_changes: queued.changes.max(0) as u64,
+                parked_uploads: 0,
+                failing_ops: 0,
+                failing_error: None,
+                staged_bytes: 0,
+                staged_oldest_secs: 0,
+                paused: false,
+                paused_until: None,
+                session_expired: false,
+                tokens_unsaved: pdfs_core::auth::tokens_unsaved(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }
+        }
+        Request::Pin { path } => pin(served, &path, PinState::Pinned),
+        Request::Unpin { path } => pin(served, &path, PinState::Unpinned),
+        Request::ListPins => Response::Pins {
+            pins: parts.cache.list_pins(),
+        },
+        other => error(format!(
+            "the Windows host does not serve {} yet",
+            serde_json::to_value(&other)
+                .ok()
+                .and_then(|v| match v {
+                    serde_json::Value::String(name) => Some(name),
+                    serde_json::Value::Object(map) => map.keys().next().cloned(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "this request".into())
+        )),
+    }
+}
+
+fn pin(served: &Served, path: &str, state: PinState) -> Response {
+    let full = below_root(served, path);
+    let shown = full
+        .strip_prefix(&served.root)
+        .unwrap_or(&full)
+        .display()
+        .to_string();
+    if !full.starts_with(&served.root) {
+        return error(format!(
+            "{} is not in {}",
+            full.display(),
+            served.root.display()
+        ));
+    }
+    let identity = match served.pins.set(&full, state) {
+        Ok(identity) => identity,
+        Err(message) => return error(message),
+    };
+    let cache = &served.provider.parts().cache;
+    let recorded = match state {
+        PinState::Pinned => cache.add_pin(&identity.uid, Path::new(&shown), full.is_dir()),
+        _ => cache.remove_pin(&identity.uid),
+    };
+    if let Err(e) = recorded {
+        warn!(error = %e, path = %full.display(), "the pin could not be recorded");
+    }
+    Response::Ok {
+        message: match state {
+            PinState::Pinned => format!("Pinned {shown}: kept on this device."),
+            _ => format!("Unpinned {shown}: its space is freed."),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::fs::MetadataExt as _;
+    use std::time::{Duration, Instant};
+
+    use pdfs_cfapi::follow::populate;
+    use pdfs_cfapi::test_support::{Fixture, TempDir};
+    use pdfs_cfapi::{Local, syncroot};
+    use pdfs_core::control::send;
+
+    use super::*;
+
+    fn hydrated(path: &Path) -> bool {
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & RECALL_ON_DATA_ACCESS == 0)
+    }
+
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn the_pipe_serves_status_and_pins() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("debug")
+            .with_test_writer()
+            .try_init();
+        let f = Fixture::new();
+        let dir = TempDir::new("host-root");
+        let root = dir.0.join("Proton Drive");
+        std::fs::create_dir(&root).unwrap();
+        syncroot::register(
+            &root,
+            "Proton Drive (host test)",
+            "0.1",
+            &f.provider.root_identity(),
+        )
+        .expect("register");
+        let host = f.drive_host();
+        let _drain = host.start_drain(1);
+        let local = Arc::new(Local::new(f.provider.parts().clone(), host.clone()));
+        let connection = syncroot::connect(&root, f.provider.clone(), local).expect("connect");
+        let pipe = PathBuf::from(format!(r"\\.\pipe\pdfs-host-test-{}", std::process::id()));
+        let control = Control::start(
+            pipe.clone(),
+            Served {
+                username: "tester".into(),
+                root: root.clone(),
+                provider: f.provider.clone(),
+                host,
+                pins: Pins::new(&root, populate(f.provider.clone())),
+            },
+        )
+        .expect("listen");
+        // Listed from another process: Windows sends the process that
+        // connected the root no callbacks for its own I/O.
+        let listed = std::process::Command::new("cmd")
+            .args(["/c", "dir", "/b"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(listed.success());
+        let a = root.join("a.txt");
+
+        let Ok(Response::Status {
+            username,
+            mountpoint,
+            online,
+            ..
+        }) = send(&pipe, &Request::Status)
+        else {
+            panic!("no status");
+        };
+        assert_eq!(username, "tester");
+        assert_eq!(mountpoint, root.display().to_string());
+        assert!(online);
+
+        let answer = send(
+            &pipe,
+            &Request::Pin {
+                path: "a.txt".into(),
+            },
+        );
+        assert!(matches!(answer, Ok(Response::Ok { .. })), "{answer:?}");
+        eventually("a pinned file is hydrated", || hydrated(&a));
+        let Ok(Response::Pins { pins }) = send(&pipe, &Request::ListPins) else {
+            panic!("no pin list");
+        };
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].path, "a.txt");
+
+        let full = a.display().to_string();
+        let answer = send(&pipe, &Request::Unpin { path: full });
+        assert!(matches!(answer, Ok(Response::Ok { .. })), "{answer:?}");
+        eventually("an unpinned file drops its bytes", || !hydrated(&a));
+        let Ok(Response::Pins { pins }) = send(&pipe, &Request::ListPins) else {
+            panic!("no pin list");
+        };
+        assert!(pins.is_empty());
+
+        let answer = send(
+            &pipe,
+            &Request::Pin {
+                path: r"C:\Windows\win.ini".into(),
+            },
+        );
+        assert!(matches!(answer, Ok(Response::Error { .. })), "{answer:?}");
+        let answer = send(
+            &pipe,
+            &Request::ListDir {
+                path: String::new(),
+            },
+        );
+        assert!(matches!(answer, Ok(Response::Error { .. })), "{answer:?}");
+
+        drop(control);
+        drop(connection);
+        let _ = syncroot::unregister(&root);
+    }
+}

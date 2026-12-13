@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 parking_lot = "0.12"
 tracing = "0.1"
 anyhow = "1"
+serde_json = "1"
 rpassword = "7"
 zeroize = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -30,5 +31,6 @@ windows = { version = "0.62", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_CorrelationVector",
   "Win32_System_IO",
+  "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use pdfs_cfapi::follow::Follow;
+use pdfs_cfapi::follow::{Follow, populate};
+use pdfs_cfapi::pinning::Pins;
 use pdfs_cfapi::{Local, Provider, Remote, syncroot};
 use pdfs_core::auth;
 use pdfs_core::config::AppDirs;
@@ -16,6 +17,7 @@ use pdfs_store::db::Db;
 use pdfs_vfs::standalone::DriveHost;
 use tracing::{info, warn};
 
+use crate::control::{Control, Served};
 use crate::link::Link;
 
 /// How often Drive's changes are read.
@@ -95,6 +97,16 @@ pub fn run(dirs: &AppDirs, root: Option<PathBuf>) -> Result<()> {
     let local = Arc::new(Local::new(parts.clone(), host.clone()));
     let connection = syncroot::connect(&path, provider.clone(), local)
         .with_context(|| format!("connect the sync root {}", path.display()))?;
+    let control = Control::start(
+        dirs.control_socket(),
+        Served {
+            username: auth::load().map(|s| s.username).unwrap_or_default(),
+            root: path.clone(),
+            provider: provider.clone(),
+            host: host.clone(),
+            pins: Pins::new(&path, populate(provider.clone())),
+        },
+    )?;
     let remote = Remote::open(provider.clone(), drive, rt.handle().clone())
         .context("read where Drive's changes stand")?;
     let follow = Follow::start(&path, remote, FOLLOW_EVERY);
@@ -103,6 +115,7 @@ pub fn run(dirs: &AppDirs, root: Option<PathBuf>) -> Result<()> {
     rt.block_on(tokio::signal::ctrl_c())
         .context("wait for the end")?;
     info!("stopping");
+    drop(control);
     drop(follow);
     drop(connection);
     if !host.wait_drained(LAST_DRAIN) {
