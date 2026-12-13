@@ -419,3 +419,50 @@ fn always_keep_hydrates_and_free_up_space_drops_the_bytes() {
     let out = TempDir::new("out");
     assert_eq!(fetch(&b, &out.0), b"beta");
 }
+
+#[test]
+fn a_root_connected_again_after_a_restart_still_takes_changes() {
+    let f = Fixture::new();
+    let mut root = root(&f);
+    list(&root.path);
+    list(&root.path.join("docs"));
+
+    // The host ends and starts again: a new provider over the same store,
+    // whose tree knows nothing until it is restored, and Windows lists
+    // nothing again.
+    drop(root.connection.take());
+    let node =
+        f.rt.block_on(pdfs_drive::DriveApi::get_node(&f.client, &f.drive.root()))
+            .unwrap()
+            .unwrap();
+    let parts = f.provider.parts();
+    let provider = Arc::new(pdfs_cfapi::Provider::standalone(
+        node,
+        Arc::new(f.client.clone()),
+        parts.db.clone(),
+        parts.cache.clone(),
+        f.rt.handle().clone(),
+    ));
+    assert_eq!(provider.restore(), 2);
+    let parts = provider.parts();
+    let host = DriveHost::new(
+        Arc::new(f.client.clone()),
+        f.rt.handle().clone(),
+        parts.tree.clone(),
+        parts.db.clone(),
+        parts.cache.clone(),
+        parts.writes.clone(),
+        f.drive.root(),
+    );
+    let _drain = host.start_drain(2);
+    let local = Arc::new(Local::new(parts.clone(), host));
+    root.connection = Some(syncroot::connect(&root.path, provider, local).expect("connect again"));
+
+    let b = root.path.join("docs").join("b.txt");
+    cmd(&["del".as_ref(), b.as_os_str()]);
+    eventually(
+        "a file deleted after the restart is gone from Drive",
+        || f.drive.lookup("docs/b.txt").is_none(),
+    );
+    assert!(!b.exists());
+}
