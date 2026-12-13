@@ -15,9 +15,9 @@
 //! [`remote::Remote`] as placeholder changes, which `follow` applies to the
 //! root.
 //!
-//! Steps 6 and 7 of the plan in proton-drive-linux's `docs/WINDOWS.md`: list
-//! and hydrate from a fake Drive, and take local changes. The daemon host
-//! comes in step 8.
+//! [`pin`] decides what Explorer's pin states ask of a file, and `pinning`
+//! applies them. `pdfs-host` puts all of it together. `docs/ARCHITECTURE.md`
+//! has the whole picture.
 
 pub mod fetch;
 #[cfg(windows)]

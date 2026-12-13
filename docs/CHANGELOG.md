@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to the Windows client. Format follows
+[Keep a Changelog](https://keepachangelog.com/1.1.0/); versions follow semver. There is no
+release yet; everything below is in the installer that CI builds from `main`.
+
+The shared crates change in [proton-drive-linux](https://github.com/narrrl/proton-drive-linux);
+its [changelog](https://github.com/narrrl/proton-drive-linux/blob/main/docs/CHANGELOG.md) has
+those changes.
+
+## [Unreleased]
+
+### Added
+
+- **My files as a Cloud Files sync root** in `%USERPROFILE%\Proton Drive`. Folders list when
+  opened, and files download when read, a block at a time. Names Windows cannot hold are shown
+  with a reversible escape ([#1](https://github.com/narrrl/proton-drive-windows/pull/1)).
+- **Changes in the folder upload.** Deletes, renames and moves are reported by Windows, and can
+  be refused when Drive would refuse them. New files and folders, and edits to downloaded files,
+  are found by watching the folder. Every change is queued on disk first ([#2](https://github.com/narrrl/proton-drive-windows/pull/2), [#3](https://github.com/narrrl/proton-drive-windows/pull/3)).
+- **Changes on Drive show in the folder.** New items, edits, renames, moves and deletes made
+  elsewhere are applied within about 15 seconds. An edit made elsewhere drops the old bytes; our
+  own uploads change nothing ([#4](https://github.com/narrrl/proton-drive-windows/pull/4)).
+- **Always keep on this device, and free up space,** from Explorer's menu or with
+  `pdfs-host pin` and `unpin`. Pinning a folder Windows never listed keeps all of it ([#5](https://github.com/narrrl/proton-drive-windows/pull/5), [#7](https://github.com/narrrl/proton-drive-windows/pull/7)).
+- **`pdfs-host`,** the per-user process: sign-in with 2FA, mailbox password and CAPTCHA, the
+  session in Credential Manager, one host per user, a log file, and a link check that holds
+  uploads while Drive cannot be reached ([#6](https://github.com/narrrl/proton-drive-windows/pull/6)).
+- **`pdfs-host status`, `pin`, `unpin` and `pins`** over a named pipe ([#7](https://github.com/narrrl/proton-drive-windows/pull/7)).
+- **A per-user installer** (MSI) that starts the host at sign-in, adds Start menu entries, and
+  turns the folder back into a plain folder when uninstalled. **`pdfs-host stop`** and
+  **`pdfs-host unregister`** ([#8](https://github.com/narrrl/proton-drive-windows/pull/8)).
+
+### Fixed
+
+- **A restarted host knows the files it made before.** After a restart, deletes, renames and
+  edits of earlier files were refused, and changes on Drive in their folders were left out ([#9](https://github.com/narrrl/proton-drive-windows/pull/9)).

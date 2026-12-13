@@ -1,0 +1,52 @@
+# Testing
+
+| Suite | Where | Runs on | What it covers |
+|---|---|---|---|
+| Unit tests | `#[cfg(test)]` modules in both crates | Linux and Windows | The platform-free decisions: listings, identities, local changes, remote changes, pin rules, fetch ranges, restore, command parsing |
+| Sync root tests | `crates/pdfs-cfapi/tests/windows.rs` | Windows | A real sync root on NTFS served from the fake Drive: listing, hydrating, cancelling, deletes, renames, edits, new items, Drive's changes, pins, a restart |
+| Conformance | `crates/pdfs-cfapi/tests/conformance.rs` | Windows | The shared filesystem conformance scenarios of `pdfs-vfs`, run through a sync root, with the errors Windows gives where Win32 has no POSIX code |
+| Host tests | `crates/pdfs-host/src/*.rs` | Windows | The single-instance lock, the stop signal, the control pipe end to end |
+| Installer | the `msi` CI job | Windows | Build, install, check, uninstall |
+
+All of them run against `FakeDrive`, the simulated Drive from `pdfs-drive` (feature `sim`). No
+test needs an account or the network.
+
+## Running them
+
+```powershell
+cargo test --workspace --all-features -- --nocapture
+```
+
+`--all-features` turns on `pdfs-cfapi`'s `test-support` feature, which the sync root tests need.
+On Linux the same command runs the unit tests; the Windows tests are left out by `cfg(windows)`.
+
+The sync root tests register real sync roots under `%TEMP%`, one at a time. A test that panics
+still unregisters its root on the way out. If a run is killed, a stale registration of a
+folder under `%TEMP%` can stay behind; it does no harm, and each run uses new folders.
+
+## Writing a sync root test
+
+Windows sends the process that connected a root no callbacks for its own I/O. A test acts the
+way a user would, from another process: `list` runs `cmd /c dir` to populate a folder, `fetch`
+runs `cmd /c copy` to hydrate a file, `attrib +P` pins. The test process then checks the result
+on disk and on the fake Drive (`drive.tree()`, `drive.lookup()`), waiting with `eventually` for
+what happens in the background.
+
+## CI
+
+| Job | Runner | Runs |
+|---|---|---|
+| `linux` | `ubuntu-24.04` | `cargo fmt --check`, clippy with `-D warnings`, the unit tests |
+| `windows` | `windows-2025` | clippy with `-D warnings`, every test, and `pdfs-host` with no session stored |
+| `msi` | `windows-2025` | Builds the installer, installs, checks and uninstalls it, and keeps it as the `pdfs-host-msi` artifact |
+
+The shared crates have their own Windows job in proton-drive-linux (`windows-core`), which tests
+`pdfs-vfs` on `windows-2025`.
+
+## By hand
+
+What CI cannot do is tested on a real machine with a test account
+([step 8f](https://github.com/narrrl/proton-drive-linux/blob/main/docs/WINDOWS.md#steps)): sign-in,
+Explorer's own menus and icons, Office and other programs saving files, sleep and resume, losing
+and regaining the network, and an uninstall of a folder in use. Use an account that holds no data
+you cannot lose.
