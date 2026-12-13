@@ -81,7 +81,8 @@ pub fn login(dirs: &AppDirs, server: Option<String>, username: Option<String>) -
             eprintln!("warning: signed in, but the server choice was not saved: {e}");
         }
     }
-    println!("Logged in as {username}. Start pdfs-host to serve the Proton Drive folder.");
+    println!("Logged in as {username}.");
+    crate::start_host();
     Ok(())
 }
 

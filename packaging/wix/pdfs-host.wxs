@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A per-user MSI for pdfs-host: no administrator rights, installed under
+  %LOCALAPPDATA%\Programs. Build it with packaging/build-msi.ps1.
+
+  - pdfs-hostw.exe starts at sign-in through the HKCU Run key, and once at
+    the end of an install (it exits at once when nobody has signed in).
+  - The Start menu has "Proton Drive", which starts the host, and "Proton
+    Drive sign-in", which opens a console for `pdfs-host login`.
+  - An uninstall stops the host and turns the sync root back into a plain
+    folder. An upgrade only stops the host, so the new files can go in.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Proton Drive (pdfs)"
+           Manufacturer="narl"
+           Version="$(Version)"
+           UpgradeCode="dd9ca5af-e50c-4db2-bc41-7ca1dfbf5fbe"
+           Scope="perUser"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Proton Drive (pdfs) is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Proton Drive (pdfs)" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Per-user components keep an HKCU value as their key path. -->
+    <ComponentGroup Id="Host" Directory="INSTALLFOLDER">
+      <Component Id="HostConsole" Guid="aa48ced8-9e53-4a55-8d05-f8e81f7207c1">
+        <File Id="pdfs_host_exe" Source="$(BinDir)\pdfs-host.exe" />
+        <RegistryValue Root="HKCU" Key="Software\narl\pdfs" Name="console" Value="1" Type="integer" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+      <Component Id="HostWindowless" Guid="dd02238c-58a8-4160-8f75-5cf5d110ec31">
+        <File Id="pdfs_hostw_exe" Source="$(BinDir)\pdfs-hostw.exe" />
+        <RegistryValue Root="HKCU" Key="Software\narl\pdfs" Name="windowless" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+      <Component Id="StartAtSignIn">
+        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Proton Drive (pdfs)" Value="&quot;[#pdfs_hostw_exe]&quot;" Type="string" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Shortcuts" Directory="ProgramMenuFolder">
+      <Component Id="StartMenu">
+        <Shortcut Id="HostShortcut" Name="Proton Drive" Description="Serve the Proton Drive folder" Target="[#pdfs_hostw_exe]" WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="SignInShortcut" Name="Proton Drive sign-in" Description="Sign in to Proton Drive" Target="[#pdfs_host_exe]" Arguments="login" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\narl\pdfs" Name="shortcuts" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="Host" />
+      <ComponentGroupRef Id="Shortcuts" />
+    </Feature>
+
+    <CustomAction Id="StopHost" FileRef="pdfs_host_exe" ExeCommand="stop" Execute="immediate" Return="ignore" />
+    <CustomAction Id="UnregisterRoot" FileRef="pdfs_host_exe" ExeCommand="unregister" Execute="immediate" Return="ignore" />
+    <CustomAction Id="StartHost" FileRef="pdfs_hostw_exe" ExeCommand="" Execute="immediate" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="StopHost" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
+      <Custom Action="UnregisterRoot" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StartHost" After="InstallFinalize" Condition="NOT REMOVE AND NOT PDFS_NO_START" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

@@ -6,10 +6,18 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "The per-user Windows process that serves the Proton Drive sync root"
+default-run = "pdfs-host"
+
+[lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "pdfs-host"
 path = "src/main.rs"
+
+[[bin]]
+name = "pdfs-hostw"
+path = "src/bin/pdfs-hostw.rs"
 
 [dependencies]
 anyhow.workspace = true
