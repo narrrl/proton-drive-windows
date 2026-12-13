@@ -9,19 +9,28 @@
 //! so its tests run on any platform. [`syncroot`] registers the root and routes
 //! the OS callbacks to it; it builds only on Windows.
 //!
-//! This is step 6 of the plan in proton-drive-linux's `docs/WINDOWS.md`: a
-//! prototype that lists and hydrates from a fake Drive. Deletes, renames,
-//! local edits and the daemon host come in steps 7 and 8.
+//! What the user changes in the root (deletes, renames, new files and edits)
+//! goes to [`Local`], which maps it onto the namespace and open-file services
+//! over the tree the provider fills.
+//!
+//! Steps 6 and 7 of the plan in proton-drive-linux's `docs/WINDOWS.md`: list
+//! and hydrate from a fake Drive, and take local changes. The daemon host
+//! comes in step 8.
 
+pub mod fetch;
 pub mod host;
 pub mod identity;
+pub mod local;
 pub mod provider;
 #[cfg(windows)]
 pub mod syncroot;
+#[cfg(windows)]
+pub mod watch;
 
 pub use host::StandaloneHost;
 pub use identity::Identity;
-pub use provider::{Placeholder, Population, Provider};
+pub use local::{Local, LocalError, Refusal, below_root};
+pub use provider::{Parts, Placeholder, Population, Provider};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

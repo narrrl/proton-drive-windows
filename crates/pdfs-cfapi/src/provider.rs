@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pdfs_drive::DriveApi;
+use pdfs_core::lockrank::{Rank, Ranked};
+use pdfs_drive::{DriveApi, node_revision_id};
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::Db;
 use pdfs_vfs::listings::{ListError, Listings, ListingsHost};
 use pdfs_vfs::names::{Listing, Omitted, Platform};
 use pdfs_vfs::reads::{ReadError, ReadState, Reads, ReadsHost};
+use pdfs_vfs::tree::{State, StateGuard};
 use pdfs_vfs::writes::WriteState;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 use proton_drive_rs::{Node, NodeKind};
@@ -40,21 +42,50 @@ pub struct Population {
     pub omitted: Vec<Omitted<NodeUid>>,
 }
 
+/// The store and the tree a sync root's services share: the placeholders
+/// listed so far, by uid and by folder, as `pdfs-vfs` keeps them for FUSE.
+/// [`crate::local::Local`] changes them through the same tree.
+#[derive(Clone)]
+pub struct Parts {
+    pub tree: Arc<Ranked<State>>,
+    pub db: Arc<Db>,
+    pub cache: Arc<ContentCache>,
+    pub writes: WriteState,
+}
+
+impl Parts {
+    /// The tree, writing what it changes through to the database when the
+    /// guard drops.
+    pub fn state(&self) -> StateGuard<'_> {
+        StateGuard::new(self.tree.lock(), &self.db)
+    }
+}
+
 /// The Drive side of one sync root.
 pub struct Provider<H> {
     root: NodeUid,
+    parts: Parts,
     listings: Listings<H>,
     reads: Reads<H>,
 }
 
 impl<H: ReadsHost + ListingsHost> Provider<H> {
     /// A root at Drive folder `root`, which must be one of the account's own.
-    pub fn new(root: NodeUid, listings: Listings<H>, reads: Reads<H>) -> Self {
+    /// The tree starts with the root alone; each listing adds what it shows.
+    pub fn new(root: Node, parts: Parts, listings: Listings<H>, reads: Reads<H>) -> Self {
+        let uid = root.uid.clone();
+        parts.state().install_root(root);
         Provider {
-            root,
+            root: uid,
+            parts,
             listings,
             reads,
         }
+    }
+
+    /// The tree and store this root's services share.
+    pub fn parts(&self) -> &Parts {
+        &self.parts
     }
 
     /// The Drive folder the sync root shows.
@@ -68,6 +99,7 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
             uid: self.root.clone(),
             mtime: 0,
             size: 0,
+            revision: None,
         }
     }
 
@@ -93,6 +125,7 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
                 Some(placeholder(node, local))
             })
             .collect();
+        self.remember(folder, &listing, &nodes);
         for left_out in listing.omitted() {
             warn!(uid = %left_out.uid, reason = ?left_out.reason, "a Drive item has no Windows name");
         }
@@ -100,6 +133,32 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
             items,
             omitted: listing.omitted().to_vec(),
         })
+    }
+
+    /// Put what a folder shows into the tree under it, so a later delete,
+    /// rename or edit of a placeholder finds its node, parent and Drive name.
+    /// A folder the tree does not have yet (its own parent never listed)
+    /// keeps nothing.
+    fn remember(
+        &self,
+        folder: &NodeUid,
+        listing: &Listing<NodeUid>,
+        nodes: &HashMap<&NodeUid, &Node>,
+    ) {
+        let mut st = self.parts.state();
+        let Some(&parent) = st.by_uid.get(folder) else {
+            warn!(%folder, "listed a folder the tree does not have");
+            return;
+        };
+        // The listing is the folder's whole content, with what the queue has
+        // not sent laid over, so it replaces what the tree had under it, as
+        // the FUSE adapter's listing does.
+        let inos: Vec<u64> = listing
+            .shown()
+            .filter_map(|(uid, _, _)| nodes.get(uid))
+            .map(|node| st.intern(parent, (*node).clone()))
+            .collect();
+        st.children.insert(parent, inos);
     }
 
     /// Bytes `[offset, offset + len)` of the revision `id` names. Blocks, as
@@ -114,13 +173,22 @@ impl Provider<StandaloneHost> {
     /// A provider with no daemon around it ([`StandaloneHost`]). `rt` runs the
     /// Drive calls.
     pub fn standalone(
-        root: NodeUid,
+        root: Node,
         drive: Arc<dyn DriveApi>,
         db: Arc<Db>,
         cache: Arc<ContentCache>,
         rt: tokio::runtime::Handle,
     ) -> Self {
         let writes = WriteState::default();
+        let parts = Parts {
+            tree: Arc::new(Ranked::new(
+                Rank::State,
+                State::new(db.clone(), HashMap::new()),
+            )),
+            db: db.clone(),
+            cache: cache.clone(),
+            writes: writes.clone(),
+        };
         let listings = Listings::new(
             drive.clone(),
             db,
@@ -136,7 +204,7 @@ impl Provider<StandaloneHost> {
             rt,
             StandaloneHost,
         );
-        Provider::new(root, listings, reads)
+        Provider::new(root, parts, listings, reads)
     }
 }
 
@@ -157,6 +225,7 @@ fn placeholder(node: &Node, local: &str) -> Placeholder {
             uid: node.uid.clone(),
             mtime: node.modification_time,
             size,
+            revision: node_revision_id(node),
         },
         is_dir,
     }

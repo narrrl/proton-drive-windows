@@ -14,8 +14,17 @@
 //! already on its way from Drive still lands in the block cache, so a retry
 //! reads it from there.
 //!
-//! Not yet handled: deletes, renames and local edits (step 7), and
-//! the Explorer integration of `StorageProviderSyncRootManager` (step 8).
+//! A delete or a rename of a placeholder (`NOTIFY_DELETE`, `NOTIFY_RENAME`)
+//! goes to [`Local`] before it happens, and is acknowledged only once the
+//! tree and the queue have it; a refusal fails the user's delete or rename.
+//! A rename out of the root trashes the Drive item, as a delete does.
+//!
+//! Edits of hydrated files and new items, which Windows does not report,
+//! are found by a watch on the root ([`crate::watch`]) that runs as long as
+//! the connection.
+//!
+//! Not yet handled: the Explorer integration of
+//! `StorageProviderSyncRootManager` (step 8).
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -27,18 +36,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
+use pdfs_vfs::files::FilesHost;
 use pdfs_vfs::listings::{ListError, ListingsHost};
+use pdfs_vfs::namespace::NamespaceHost;
 use pdfs_vfs::reads::{ReadError, ReadsHost};
 use tracing::warn;
 use windows::Win32::Foundation::{
-    NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_CLOUD_FILE_IN_USE,
+    STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_CLOUD_FILE_UNSUCCESSFUL,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
 };
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::core::{GUID, PCWSTR};
 
 use crate::identity::Identity;
+use crate::local::{Local, LocalError, Refusal, below_root};
 use crate::provider::{Placeholder, Provider};
+use crate::watch::Watch;
 
 /// This provider's id. Windows keys a sync root's registration by it.
 pub const PROVIDER_ID: GUID = GUID::from_u128(0x6c1f5a52_9a5e_4c1b_8d7e_2f8e4b1c9a31);
@@ -46,14 +61,10 @@ pub const PROVIDER_ID: GUID = GUID::from_u128(0x6c1f5a52_9a5e_4c1b_8d7e_2f8e4b1c
 /// The most bytes one `TRANSFER_DATA` carries.
 const TRANSFER_CHUNK: u64 = 4 << 20;
 
-/// Cloud Files moves data in units of this many bytes, except at the end of a
-/// file.
-const TRANSFER_ALIGN: u64 = 4096;
-
 /// Seconds from 1601-01-01, where `FILETIME` counts from, to the Unix epoch.
 const EPOCH_AS_FILETIME_SECS: i64 = 11_644_473_600;
 
-fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+pub(crate) fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
@@ -107,8 +118,12 @@ pub fn unregister(path: &Path) -> windows::core::Result<()> {
 }
 
 /// What every callback reaches through `CallbackContext`.
-struct Context<H> {
+struct Context<H, L> {
     provider: Arc<Provider<H>>,
+    local: Arc<Local<L>>,
+    /// The root's full path, as `canonicalize` gives it, to place a rename
+    /// target in the tree.
+    root: String,
     /// Transfers Windows has cancelled, by transfer key, until their fetch
     /// sees it.
     cancelled: Mutex<HashSet<i64>>,
@@ -116,7 +131,7 @@ struct Context<H> {
     cancels: AtomicU64,
 }
 
-impl<H> Context<H> {
+impl<H, L> Context<H, L> {
     fn take_cancel(&self, transfer: i64) -> bool {
         self.cancelled.lock().remove(&transfer)
     }
@@ -124,13 +139,15 @@ impl<H> Context<H> {
 
 /// The OS callbacks of one sync root, routed to a provider. Disconnects on
 /// drop.
-pub struct Connection<H> {
+pub struct Connection<H, L> {
     key: CF_CONNECTION_KEY,
-    context: *mut Context<H>,
-    _table: Box<[CF_CALLBACK_REGISTRATION; 4]>,
+    context: *mut Context<H, L>,
+    _table: Box<[CF_CALLBACK_REGISTRATION; 6]>,
+    /// Stopped before the callbacks are disconnected.
+    watch: Option<Watch>,
 }
 
-impl<H> Connection<H> {
+impl<H, L> Connection<H, L> {
     /// How many fetches Windows has cancelled on this root.
     pub fn cancels(&self) -> u64 {
         // SAFETY: the context lives until drop.
@@ -138,11 +155,13 @@ impl<H> Connection<H> {
     }
 }
 
-// SAFETY: the context is only read, and the provider is `Sync`.
-unsafe impl<H: Send + Sync> Send for Connection<H> {}
+// SAFETY: the context is only read, and the provider and the local side are
+// `Sync`.
+unsafe impl<H: Send + Sync, L: Send + Sync> Send for Connection<H, L> {}
 
-impl<H> Drop for Connection<H> {
+impl<H, L> Drop for Connection<H, L> {
     fn drop(&mut self) {
+        drop(self.watch.take());
         // SAFETY: the key came from `CfConnectSyncRoot`. After it returns no
         // callback runs, so the context can go.
         unsafe {
@@ -154,24 +173,60 @@ impl<H> Drop for Connection<H> {
     }
 }
 
-/// Serve the sync root at `path` from `provider`.
-pub fn connect<H: ReadsHost + ListingsHost>(
+/// The host bounds of a connection's local side.
+pub trait ChangeHost: FilesHost<Error = Self::E> + NamespaceHost<Error = Self::E> + Clone {
+    type E: std::fmt::Debug;
+}
+
+impl<T, E> ChangeHost for T
+where
+    T: FilesHost<Error = E> + NamespaceHost<Error = E> + Clone,
+    E: std::fmt::Debug,
+{
+    type E = E;
+}
+
+/// `path` in full, long names and all, as Windows reports paths in the root.
+fn canonical(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Serve the sync root at `path` from `provider`, with what the user changes
+/// in it going to `local`, which shares the provider's tree.
+pub fn connect<H: ReadsHost + ListingsHost, L: ChangeHost + Send + Sync + 'static>(
     path: &Path,
     provider: Arc<Provider<H>>,
-) -> windows::core::Result<Connection<H>> {
+    local: Arc<Local<L>>,
+) -> windows::core::Result<Connection<H, L>>
+where
+    L::E: Send,
+{
+    let watch = Watch::start(path, canonical(path), local.clone())?;
+    let root = canonical(path);
     let path = wide(path);
     let table = Box::new([
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
-            Callback: Some(on_fetch_placeholders::<H>),
+            Callback: Some(on_fetch_placeholders::<H, L>),
         },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_FETCH_DATA,
-            Callback: Some(on_fetch_data::<H>),
+            Callback: Some(on_fetch_data::<H, L>),
         },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
-            Callback: Some(on_cancel_fetch_data::<H>),
+            Callback: Some(on_cancel_fetch_data::<H, L>),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_DELETE,
+            Callback: Some(on_notify_delete::<H, L>),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
+            Callback: Some(on_notify_rename::<H, L>),
         },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_NONE,
@@ -180,6 +235,8 @@ pub fn connect<H: ReadsHost + ListingsHost>(
     ]);
     let context = Box::into_raw(Box::new(Context {
         provider,
+        local,
+        root,
         cancelled: Mutex::new(HashSet::new()),
         cancels: AtomicU64::new(0),
     }));
@@ -197,6 +254,7 @@ pub fn connect<H: ReadsHost + ListingsHost>(
             key,
             context,
             _table: table,
+            watch: Some(watch),
         }),
         Err(error) => {
             // SAFETY: never handed to Windows.
@@ -250,13 +308,13 @@ fn operation(info: &CF_CALLBACK_INFO, kind: CF_OPERATION_TYPE) -> CF_OPERATION_I
     op
 }
 
-unsafe extern "system" fn on_fetch_placeholders<H: ReadsHost + ListingsHost>(
+unsafe extern "system" fn on_fetch_placeholders<H: ReadsHost + ListingsHost, L>(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
     // SAFETY: Windows passes a valid info, and the context is ours.
     let info = unsafe { &*info };
-    let context = unsafe { &*(info.CallbackContext as *const Context<H>) };
+    let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
     let folder = unsafe { identity_of(info) }
         .map(|id| id.uid)
         .unwrap_or_else(|| context.provider.root().clone());
@@ -321,29 +379,37 @@ fn transfer_placeholders(info: &CF_CALLBACK_INFO, items: &[Placeholder], status:
     }
 }
 
-unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost>(
+unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost, L>(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
     // SAFETY: Windows passes valid pointers, and the context is ours.
     let info = unsafe { &*info };
-    let context = unsafe { &*(info.CallbackContext as *const Context<H>) };
+    let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
     let fetch = unsafe { (*params).Anonymous.FetchData };
-    let offset = fetch.RequiredFileOffset.max(0) as u64;
-    let wanted = fetch.RequiredLength.max(0) as u64;
-    tracing::debug!(offset, wanted, "FETCH_DATA");
     let Some(id) = (unsafe { identity_of(info) }) else {
+        let offset = fetch.RequiredFileOffset.max(0) as u64;
+        let wanted = fetch.RequiredLength.max(0) as u64;
         transfer_data(info, offset, wanted, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
         return;
     };
-    // Whole units, or up to the end of the file.
-    let end = (offset + wanted)
-        .div_ceil(TRANSFER_ALIGN)
-        .saturating_mul(TRANSFER_ALIGN)
-        .min(id.size);
-    let mut at = offset;
+    let plan = crate::fetch::plan(
+        fetch.RequiredFileOffset,
+        fetch.RequiredLength,
+        fetch.OptionalFileOffset,
+        fetch.OptionalLength,
+        id.size,
+    );
+    tracing::debug!(?plan, "FETCH_DATA");
+    let end = plan.end;
+    let mut at = plan.start;
     while at < end {
-        let len = TRANSFER_CHUNK.min(end - at);
+        // Past the required range only what is on offer is left: a failure
+        // there stops quietly, and Windows asks again for what it needs.
+        let optional = at >= plan.required_end;
+        // A chunk stays on one side of the required end.
+        let stop = if optional { end } else { plan.required_end };
+        let len = TRANSFER_CHUNK.min(stop - at);
         let read = catch_unwind(AssertUnwindSafe(|| context.provider.data(&id, at, len)));
         if context.take_cancel(info.TransferKey) {
             tracing::debug!(at, "a cancelled fetch stops");
@@ -356,30 +422,43 @@ unsafe extern "system" fn on_fetch_data<H: ReadsHost + ListingsHost>(
                 }
                 at += len;
             }
+            _ if optional => return,
             Ok(Ok(bytes)) => {
                 warn!(got = bytes.len(), len, "a read came back short");
-                transfer_data(info, at, end - at, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                transfer_data(
+                    info,
+                    at,
+                    plan.required_end - at,
+                    None,
+                    STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                );
                 return;
             }
             Ok(Err(error)) => {
-                transfer_data(info, at, end - at, None, read_status(error));
+                transfer_data(info, at, plan.required_end - at, None, read_status(error));
                 return;
             }
             Err(_) => {
-                transfer_data(info, at, end - at, None, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                transfer_data(
+                    info,
+                    at,
+                    plan.required_end - at,
+                    None,
+                    STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                );
                 return;
             }
         }
     }
 }
 
-unsafe extern "system" fn on_cancel_fetch_data<H: ReadsHost + ListingsHost>(
+unsafe extern "system" fn on_cancel_fetch_data<H: ReadsHost + ListingsHost, L>(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
     // SAFETY: Windows passes a valid info, and the context is ours.
     let info = unsafe { &*info };
-    let context = unsafe { &*(info.CallbackContext as *const Context<H>) };
+    let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
     tracing::debug!(transfer = info.TransferKey, "CANCEL_FETCH_DATA");
     context.cancelled.lock().insert(info.TransferKey);
     context.cancels.fetch_add(1, Ordering::Relaxed);
@@ -414,5 +493,118 @@ fn transfer_data(
             warn!(%error, offset, len, "handing file data to Windows failed");
             false
         }
+    }
+}
+
+/// The status that answers a change refused for `refusal`.
+fn refusal_status(refusal: Refusal) -> NTSTATUS {
+    match refusal {
+        Refusal::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        Refusal::Denied => STATUS_ACCESS_DENIED,
+        Refusal::Exists => STATUS_OBJECT_NAME_COLLISION,
+        Refusal::Busy => STATUS_CLOUD_FILE_IN_USE,
+        Refusal::Failed => STATUS_CLOUD_FILE_UNSUCCESSFUL,
+    }
+}
+
+/// The status a local change ended with, logged when it was refused.
+fn change_status<E: std::fmt::Debug>(
+    what: &str,
+    outcome: std::thread::Result<Result<(), LocalError<E>>>,
+) -> NTSTATUS {
+    match outcome {
+        Ok(Ok(())) => STATUS_SUCCESS,
+        Ok(Err(error)) => {
+            warn!(?error, what, "a change in the sync root was refused");
+            refusal_status(error.refusal())
+        }
+        Err(_) => {
+            warn!(what, "a change in the sync root panicked");
+            STATUS_CLOUD_FILE_UNSUCCESSFUL
+        }
+    }
+}
+
+unsafe extern "system" fn on_notify_delete<H: ReadsHost + ListingsHost, L: ChangeHost>(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    // SAFETY: Windows passes a valid info, and the context is ours.
+    let info = unsafe { &*info };
+    let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
+    let status = match unsafe { identity_of(info) } {
+        Some(id) => {
+            tracing::debug!(uid = %id.uid, "NOTIFY_DELETE");
+            change_status(
+                "delete",
+                catch_unwind(AssertUnwindSafe(|| context.local.delete(&id))),
+            )
+        }
+        // Not a placeholder of ours: nothing on Drive to change.
+        None => STATUS_SUCCESS,
+    };
+    acknowledge(info, CF_OPERATION_TYPE_ACK_DELETE, status);
+}
+
+unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: ChangeHost>(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+) {
+    // SAFETY: Windows passes valid pointers, and the context is ours.
+    let info = unsafe { &*info };
+    let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
+    let rename = unsafe { (*params).Anonymous.Rename };
+    let target = unsafe { rename.TargetPath.to_string() }.unwrap_or_default();
+    let in_scope = rename.Flags.0 & CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE.0 != 0;
+    let status = match unsafe { identity_of(info) } {
+        // Not a placeholder of ours: nothing on Drive to change.
+        None => STATUS_SUCCESS,
+        // Moved out of the root: it leaves Drive, as with a delete.
+        Some(id) if !in_scope => {
+            tracing::debug!(uid = %id.uid, target, "NOTIFY_RENAME out of the root");
+            change_status(
+                "move out of the root",
+                catch_unwind(AssertUnwindSafe(|| context.local.delete(&id))),
+            )
+        }
+        Some(id) => {
+            tracing::debug!(uid = %id.uid, target, "NOTIFY_RENAME");
+            change_status(
+                "rename",
+                catch_unwind(AssertUnwindSafe(|| {
+                    let mut names =
+                        below_root(&context.root, &target).ok_or(LocalError::Unknown)?;
+                    let name = names.pop().ok_or(LocalError::Unknown)?;
+                    let to = context.local.folder_at(&names)?;
+                    context.local.rename(&id, &to, &name)
+                })),
+            )
+        }
+    };
+    acknowledge(info, CF_OPERATION_TYPE_ACK_RENAME, status);
+}
+
+/// Let a delete or a rename go ahead (`STATUS_SUCCESS`), or fail it with
+/// `status`.
+fn acknowledge(info: &CF_CALLBACK_INFO, kind: CF_OPERATION_TYPE, status: NTSTATUS) {
+    let op = operation(info, kind);
+    // SAFETY: as in `transfer_placeholders`.
+    let mut params: CF_OPERATION_PARAMETERS = unsafe { std::mem::zeroed() };
+    let member_size = if kind == CF_OPERATION_TYPE_ACK_DELETE {
+        // SAFETY: the union is zeroed, and this member is the one written.
+        let member = unsafe { &mut params.Anonymous.AckDelete };
+        member.CompletionStatus = status;
+        size_of_val(member)
+    } else {
+        // SAFETY: as above.
+        let member = unsafe { &mut params.Anonymous.AckRename };
+        member.CompletionStatus = status;
+        size_of_val(member)
+    };
+    params.ParamSize =
+        (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + member_size) as u32;
+    // SAFETY: `params` is a live local.
+    if let Err(error) = unsafe { CfExecute(&op, &mut params) } {
+        warn!(%error, "acknowledging a change in the sync root failed");
     }
 }

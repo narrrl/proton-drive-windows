@@ -6,15 +6,19 @@
 
 #![cfg(windows)]
 
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use pdfs_cfapi::StandaloneHost;
 use pdfs_cfapi::syncroot::{self, Connection};
 use pdfs_cfapi::test_support::{Fixture, TempDir};
+use pdfs_cfapi::{Local, StandaloneHost};
 use pdfs_drive::sim::fake_drive::Faults;
+use pdfs_vfs::headless::LocalHost;
+use proton_drive_rs::proton_sdk::ids::NodeUid;
 
 /// Held by each test for as long as its sync root is registered. Roots of
 /// one provider registered and unregistered in parallel fail the
@@ -23,8 +27,10 @@ static ONE_ROOT_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// A registered, connected sync root; unregistered on drop.
 struct Root {
-    connection: Option<Connection<StandaloneHost>>,
+    connection: Option<Connection<StandaloneHost, LocalHost>>,
     path: PathBuf,
+    /// What the local side committed, in place of uploads.
+    host: LocalHost,
     _dir: TempDir,
     /// Last, so it is let go after the unregister in `drop`.
     _serial: MutexGuard<'static, ()>,
@@ -87,10 +93,14 @@ fn root_at(f: &Fixture, name: &str) -> Root {
         &f.provider.root_identity(),
     )
     .expect("register the sync root");
-    let connection = syncroot::connect(&path, f.provider.clone()).expect("connect");
+    let parts = f.provider.parts().clone();
+    let host = LocalHost::new(parts.tree.clone(), parts.db.clone(), parts.cache.clone());
+    let local = Arc::new(Local::new(parts, host.clone()));
+    let connection = syncroot::connect(&path, f.provider.clone(), local).expect("connect");
     Root {
         connection: Some(connection),
         path,
+        host,
         _dir: dir,
         _serial: serial,
     }
@@ -160,4 +170,159 @@ fn a_cancelled_fetch_stops_and_a_retry_completes() {
     f.client.set_faults(Faults::none());
 
     assert_eq!(fetch(&big, &out.0), f.big);
+}
+
+/// The Drive names the tree holds in the root, or in its folder `folder`,
+/// sorted.
+fn tree_names(f: &Fixture, folder: &str) -> Vec<String> {
+    let parts = f.provider.parts();
+    let st = parts.state();
+    let mut ino = *st.roots.iter().next().unwrap();
+    if !folder.is_empty() {
+        ino = st.children[&ino]
+            .iter()
+            .copied()
+            .find(|kid| st.entries[kid].node.name == folder)
+            .unwrap();
+    }
+    let mut names: Vec<String> = st
+        .children
+        .get(&ino)
+        .into_iter()
+        .flatten()
+        .filter_map(|kid| st.entries.get(kid))
+        .filter(|entry| !entry.unlinked)
+        .map(|entry| entry.node.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_delete_and_a_rename_in_the_root_reach_the_tree() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    list(&root.path.join("docs"));
+
+    cmd(&["del".as_ref(), root.path.join("a.txt").as_os_str()]);
+    assert!(!root.path.join("a.txt").exists());
+    assert_eq!(tree_names(&f, ""), ["big.bin", "docs", "what?.txt"]);
+
+    // Into a folder and under a name only the escape can show: Drive gets
+    // the name it allows.
+    let target = root.path.join("docs").join("moved？.bin");
+    cmd(&[
+        "move".as_ref(),
+        root.path.join("big.bin").as_os_str(),
+        target.as_os_str(),
+    ]);
+    assert!(target.exists());
+    assert_eq!(tree_names(&f, "docs"), ["b.txt", "moved?.bin"]);
+    assert_eq!(tree_names(&f, ""), ["docs", "what?.txt"]);
+}
+
+#[test]
+fn a_folder_with_files_left_in_it_is_not_deleted() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    list(&root.path.join("docs"));
+    // `rd` without `/s` refuses on its own; the provider must refuse too when
+    // asked to delete the folder while the tree still has its file.
+    let status = Command::new("cmd")
+        .args(["/c", "rd"])
+        .arg(root.path.join("docs"))
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(root.path.join("docs").join("b.txt").exists());
+    assert_eq!(tree_names(&f, "docs"), ["b.txt"]);
+}
+
+/// Wait up to 20 s for `what` to hold, as the watch settles a path only once
+/// it has been quiet.
+fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !holds() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The uid the tree holds for `name` in the root, or in its folder `folder`.
+fn uid_of(f: &Fixture, folder: &str, name: &str) -> Option<NodeUid> {
+    let parts = f.provider.parts();
+    let st = parts.state();
+    let mut ino = *st.roots.iter().next().unwrap();
+    if !folder.is_empty() {
+        ino = st
+            .children
+            .get(&ino)?
+            .iter()
+            .copied()
+            .find(|kid| st.entries[kid].node.name == folder)?;
+    }
+    st.children
+        .get(&ino)?
+        .iter()
+        .map(|kid| &st.entries[kid])
+        .find(|entry| entry.node.name == name && !entry.unlinked)
+        .map(|entry| entry.uid.clone())
+}
+
+#[test]
+fn a_new_file_and_a_new_folder_with_a_file_reach_the_tree() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    let outside = TempDir::new("outside");
+
+    let note = outside.0.join("note.txt");
+    std::fs::write(&note, b"made here").unwrap();
+    cmd(&[
+        "copy".as_ref(),
+        "/b".as_ref(),
+        note.as_os_str(),
+        root.path.as_os_str(),
+    ]);
+    eventually("the new file reaches the tree", || {
+        uid_of(&f, "", "note.txt")
+            .is_some_and(|uid| root.host.committed(&uid).as_deref() == Some(&b"made here"[..]))
+    });
+
+    // A folder moved in arrives as one event; what it holds comes with it.
+    let folder = outside.0.join("trip");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("day1.txt"), b"sun").unwrap();
+    cmd(&[
+        "move".as_ref(),
+        folder.as_os_str(),
+        root.path.join("trip").as_os_str(),
+    ]);
+    eventually("the new folder and its file reach the tree", || {
+        uid_of(&f, "trip", "day1.txt")
+            .is_some_and(|uid| root.host.committed(&uid).as_deref() == Some(&b"sun"[..]))
+    });
+}
+
+#[test]
+fn an_edit_of_a_hydrated_file_is_committed() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    let a = root.path.join("a.txt");
+    let uid = uid_of(&f, "", "a.txt").unwrap();
+    // Appending hydrates the file first, then writes, which takes it out of
+    // sync.
+    // `raw_arg`: cmd does not read the backslash escapes `arg` would add
+    // around the quotes.
+    let status = Command::new("cmd")
+        .raw_arg(format!("/c echo more>> \"{}\"", a.display()))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    eventually("the edit is committed", || {
+        root.host.committed(&uid).as_deref() == Some(&b"alphamore\r\n"[..])
+    });
 }

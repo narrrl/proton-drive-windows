@@ -10,7 +10,8 @@ rust-version = "1.99"
 repository = "https://github.com/narrrl/proton-drive-windows"
 
 [workspace.dependencies]
-# The shared services, from proton-drive-linux main.
+# The shared services.
+pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
 pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
 pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
 pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", branch = "main" }
@@ -21,7 +22,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Security",
   "Win32_Storage_CloudFilters",
   "Win32_Storage_FileSystem",
   "Win32_System_CorrelationVector",
+  "Win32_System_IO",
 ] }
