@@ -23,7 +23,7 @@ use pdfs_cfapi::Local;
 use pdfs_cfapi::syncroot;
 use pdfs_cfapi::test_support::{Fixture, TempDir};
 use pdfs_vfs::conformance::{Adapter, run};
-use pdfs_vfs::headless::{Failure, LocalHost};
+use pdfs_vfs::headless::Failure;
 
 /// The child serves the root at this path while it runs.
 const SERVE_ENV: &str = "PDFS_CFAPI_SERVE_ROOT";
@@ -211,9 +211,10 @@ fn serve_a_root_for_another_process() {
         &f.provider.root_identity(),
     )
     .expect("register the sync root");
-    let parts = f.provider.parts().clone();
-    let host = LocalHost::new(parts.tree.clone(), parts.db.clone(), parts.cache.clone());
-    let local = Arc::new(Local::new(parts, host));
+    let host = f.drive_host();
+    // What the scenarios change is sent to the fake Drive as they run.
+    let _drain = host.start_drain(2);
+    let local = Arc::new(Local::new(f.provider.parts().clone(), host));
     let connection = syncroot::connect(&root, f.provider.clone(), local).expect("connect");
     std::fs::write(root.with_extension("ready"), b"").unwrap();
     let stop = root.with_extension("stop");

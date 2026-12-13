@@ -11,14 +11,18 @@
 //! the FUSE adapter uses. Like [`crate::Provider`], it knows nothing of
 //! Windows, so its tests run on every platform.
 //!
-//! The host behind both services queues and uploads the change. The upload
-//! queue still lives in proton-drive-linux's `pdfs-fuse`, so the tests serve
-//! them with `pdfs_vfs::headless::LocalHost`, which keeps changes in the store
-//! and the tree.
+//! The host behind both services queues and uploads the change. The tests
+//! serve them with `pdfs_vfs::standalone::DriveHost`, which queues each change
+//! in the store and drains the queue to the fake Drive.
+//!
+//! A new item's placeholder carries the stand-in uid its create was queued
+//! under. Once the create lands, the tree knows the node by the uid Drive gave
+//! it, and [`Local`] finds it through the store's row for the stand-in.
 
 use std::path::Path;
 
-use pdfs_drive::{node_revision_id, node_size};
+use pdfs_drive::{node_revision_id, node_size, parse_uid};
+use pdfs_store::db::local_lid;
 use pdfs_vfs::files::{FileError, Files, FilesHost, LocalBase};
 use pdfs_vfs::names::Platform;
 use pdfs_vfs::namespace::{Namespace, NamespaceError, NamespaceHost, RenameFlags};
@@ -165,8 +169,18 @@ where
     }
 
     fn find(&self, uid: &NodeUid) -> Result<Found, LocalError<E>> {
+        let known = self.parts.state().by_uid.get(uid).copied();
+        // Asked apart from the tree: the store is not read under its lock.
+        let landed = match known {
+            Some(_) => None,
+            None => self.landed(uid),
+        };
         let st = self.parts.state();
-        let ino = *st.by_uid.get(uid).ok_or(LocalError::Unknown)?;
+        let ino = match (known, landed) {
+            (Some(ino), _) => ino,
+            (None, Some(real)) => *st.by_uid.get(&real).ok_or(LocalError::Unknown)?,
+            (None, None) => return Err(LocalError::Unknown),
+        };
         let entry = st.entries.get(&ino).ok_or(LocalError::Unknown)?;
         Ok(Found {
             ino,
@@ -174,6 +188,19 @@ where
             name: entry.node.name.clone(),
             is_dir: entry.node.is_folder(),
         })
+    }
+
+    /// The uid Drive gave the node queued under the stand-in `uid`, once its
+    /// create has landed.
+    fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
+        let lid = local_lid(&uid.to_string())?;
+        self.parts
+            .db
+            .uid_of_lid(lid)
+            .ok()
+            .flatten()
+            .and_then(|real| parse_uid(&real))
+            .filter(|real| real != uid)
     }
 
     /// The identity a placeholder for the tree's node `ino` carries.
@@ -321,23 +348,42 @@ mod tests {
     use super::*;
     use crate::Placeholder;
     use crate::test_support::Fixture;
-    use pdfs_vfs::headless::{HostError, LocalHost};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use pdfs_drive::sim::fake_drive::Entry;
+    use pdfs_vfs::headless::HostError;
+    use pdfs_vfs::standalone::DriveHost;
 
     struct Root {
         f: Fixture,
-        local: Local<LocalHost>,
-        host: LocalHost,
+        local: Local<DriveHost>,
+        host: DriveHost,
     }
 
     fn root() -> Root {
         let f = Fixture::new();
-        let parts = f.provider.parts().clone();
-        let host = LocalHost::new(parts.tree.clone(), parts.db.clone(), parts.cache.clone());
-        let local = Local::new(parts, host.clone());
+        let host = f.drive_host();
+        let local = Local::new(f.provider.parts().clone(), host.clone());
         Root { f, local, host }
     }
 
+    fn file_with(content: &[u8]) -> Option<Entry> {
+        Some(Entry::File(Arc::new(content.to_vec())))
+    }
+
     impl Root {
+        /// Drain the queue to the fake Drive, and what Drive holds then.
+        fn drained(&self) -> BTreeMap<String, Entry> {
+            let _workers = self.host.start_drain(2);
+            assert!(
+                self.host.wait_drained(Duration::from_secs(20)),
+                "the queue drains"
+            );
+            self.f.drive.tree()
+        }
+
         fn listed(&self, folder: &Identity) -> Vec<Placeholder> {
             let mut items = self.f.provider.placeholders(&folder.uid).unwrap().items;
             items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -370,9 +416,9 @@ mod tests {
         }
     }
 
-    /// The host keeps a trash in the tree only, so a listing after it would
-    /// bring the item back from the fake Drive: every identity is taken
-    /// before the first change.
+    /// A trash waits in the queue until the drain sends it, so a listing
+    /// before then would bring the item back from the fake Drive: every
+    /// identity is taken before the first change.
     #[test]
     fn a_listed_file_and_an_emptied_folder_are_deleted() {
         let r = root();
@@ -389,6 +435,8 @@ mod tests {
         r.local.delete(&b).unwrap();
         r.local.delete(&docs).unwrap();
         assert_eq!(r.tree_names(&top), ["big.bin", "what?.txt"]);
+        let drive = r.drained();
+        assert_eq!(drive.keys().collect::<Vec<_>>(), ["big.bin", "what?.txt"]);
     }
 
     #[test]
@@ -402,8 +450,14 @@ mod tests {
         let a = r.item(&top, "a.txt");
         r.local.rename(&a, &docs, "really？.txt").unwrap();
         assert_eq!(r.tree_names(&docs), ["b.txt", "really?.txt"]);
-        let st = r.f.provider.parts().state();
-        assert_eq!(st.entries[&st.by_uid[&a.uid]].node.name, "really?.txt");
+        {
+            let st = r.f.provider.parts().state();
+            assert_eq!(st.entries[&st.by_uid[&a.uid]].node.name, "really?.txt");
+        }
+        assert_eq!(
+            r.drained().get("docs/really?.txt").cloned(),
+            file_with(b"alpha")
+        );
     }
 
     #[test]
@@ -435,12 +489,14 @@ mod tests {
         let edited = r.f.dir.0.join("edited");
         std::fs::write(&edited, b"alpha, edited").unwrap();
         r.local.commit(&a, &edited).unwrap();
+        {
+            let st = r.f.provider.parts().state();
+            assert_eq!(node_size(&st.entries[&st.by_uid[&a.uid]].node), 13);
+        }
         assert_eq!(
-            r.host.committed(&a.uid).as_deref(),
-            Some(&b"alpha, edited"[..])
+            r.drained().get("a.txt").cloned(),
+            file_with(b"alpha, edited")
         );
-        let st = r.f.provider.parts().state();
-        assert_eq!(node_size(&st.entries[&st.by_uid[&a.uid]].node), 13);
     }
 
     #[test]
@@ -455,12 +511,30 @@ mod tests {
         std::fs::write(&source, b"fresh").unwrap();
         let file = r.local.create_file(&made, "n.txt", &source).unwrap();
         assert_eq!(file.size, 5);
-        assert_eq!(r.host.committed(&file.uid).as_deref(), Some(&b"fresh"[..]));
         assert!(r.tree_names(&top).contains(&"new?".to_string()));
         assert_eq!(r.tree_names(&made), ["n.txt"]);
-        // Its identity finds it again, as the next callback would.
+        assert_eq!(r.drained().get("new?/n.txt").cloned(), file_with(b"fresh"));
+        // The placeholder's stand-in identity still finds the node once its
+        // create has landed, as the next callback would.
+        r.local
+            .rename(&file, &made, "m.txt")
+            .expect("the landed file is found by its stand-in");
+        assert_eq!(r.drained().get("new?/m.txt").cloned(), file_with(b"fresh"));
         r.local.delete(&file).unwrap();
-        assert!(r.tree_names(&made).is_empty());
+        assert!(!r.drained().contains_key("new?/m.txt"));
+    }
+
+    /// A new file deleted before its create was sent never reaches Drive.
+    #[test]
+    fn a_new_file_deleted_while_queued_never_lands() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        r.listed(&top);
+        let source = r.f.dir.0.join("source");
+        std::fs::write(&source, b"brief").unwrap();
+        let file = r.local.create_file(&top, "brief.txt", &source).unwrap();
+        r.local.delete(&file).unwrap();
+        assert!(!r.drained().contains_key("brief.txt"));
     }
 
     #[test]

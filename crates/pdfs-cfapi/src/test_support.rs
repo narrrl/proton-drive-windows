@@ -9,6 +9,7 @@ use pdfs_drive::DriveApi;
 use pdfs_drive::sim::fake_drive::{FakeClient, FakeDrive, Faults};
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::Db;
+use pdfs_vfs::standalone::DriveHost;
 
 use crate::host::StandaloneHost;
 use crate::provider::Provider;
@@ -95,5 +96,21 @@ impl Fixture {
             rt,
             dir,
         }
+    }
+
+    /// A host for the local side over the provider's tree and store, which
+    /// queues each change and drains it to the fake Drive once its workers
+    /// are started.
+    pub fn drive_host(&self) -> DriveHost {
+        let parts = self.provider.parts();
+        DriveHost::new(
+            Arc::new(self.client.clone()),
+            self.rt.handle().clone(),
+            parts.tree.clone(),
+            parts.db.clone(),
+            parts.cache.clone(),
+            parts.writes.clone(),
+            self.drive.root(),
+        )
     }
 }
