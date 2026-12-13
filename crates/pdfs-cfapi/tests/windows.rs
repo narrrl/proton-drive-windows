@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use pdfs_cfapi::syncroot::{self, Connection};
 use pdfs_cfapi::test_support::{Fixture, TempDir};
 use pdfs_cfapi::{Local, StandaloneHost};
-use pdfs_drive::sim::fake_drive::Faults;
-use pdfs_vfs::headless::LocalHost;
+use pdfs_drive::sim::fake_drive::{Entry, Faults};
+use pdfs_vfs::standalone::{DrainWorkers, DriveHost};
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 
 /// Held by each test for as long as its sync root is registered. Roots of
@@ -27,10 +27,10 @@ static ONE_ROOT_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// A registered, connected sync root; unregistered on drop.
 struct Root {
-    connection: Option<Connection<StandaloneHost, LocalHost>>,
+    connection: Option<Connection<StandaloneHost, DriveHost>>,
     path: PathBuf,
-    /// What the local side committed, in place of uploads.
-    host: LocalHost,
+    /// Sends what the local side queues to the fake Drive.
+    _drain: DrainWorkers,
     _dir: TempDir,
     /// Last, so it is let go after the unregister in `drop`.
     _serial: MutexGuard<'static, ()>,
@@ -93,14 +93,14 @@ fn root_at(f: &Fixture, name: &str) -> Root {
         &f.provider.root_identity(),
     )
     .expect("register the sync root");
-    let parts = f.provider.parts().clone();
-    let host = LocalHost::new(parts.tree.clone(), parts.db.clone(), parts.cache.clone());
-    let local = Arc::new(Local::new(parts, host.clone()));
+    let host = f.drive_host();
+    let drain = host.start_drain(2);
+    let local = Arc::new(Local::new(f.provider.parts().clone(), host));
     let connection = syncroot::connect(&path, f.provider.clone(), local).expect("connect");
     Root {
         connection: Some(connection),
         path,
-        host,
+        _drain: drain,
         _dir: dir,
         _serial: serial,
     }
@@ -271,8 +271,13 @@ fn uid_of(f: &Fixture, folder: &str, name: &str) -> Option<NodeUid> {
         .map(|entry| entry.uid.clone())
 }
 
+/// Whether the fake Drive holds `content` at `path`.
+fn on_drive(f: &Fixture, path: &str, content: &[u8]) -> bool {
+    f.drive.tree().get(path) == Some(&Entry::File(Arc::new(content.to_vec())))
+}
+
 #[test]
-fn a_new_file_and_a_new_folder_with_a_file_reach_the_tree() {
+fn a_new_file_and_a_new_folder_with_a_file_land_on_drive() {
     let f = Fixture::new();
     let root = root(&f);
     list(&root.path);
@@ -286,9 +291,8 @@ fn a_new_file_and_a_new_folder_with_a_file_reach_the_tree() {
         note.as_os_str(),
         root.path.as_os_str(),
     ]);
-    eventually("the new file reaches the tree", || {
-        uid_of(&f, "", "note.txt")
-            .is_some_and(|uid| root.host.committed(&uid).as_deref() == Some(&b"made here"[..]))
+    eventually("the new file lands on Drive", || {
+        on_drive(&f, "note.txt", b"made here")
     });
 
     // A folder moved in arrives as one event; what it holds comes with it.
@@ -300,19 +304,18 @@ fn a_new_file_and_a_new_folder_with_a_file_reach_the_tree() {
         folder.as_os_str(),
         root.path.join("trip").as_os_str(),
     ]);
-    eventually("the new folder and its file reach the tree", || {
-        uid_of(&f, "trip", "day1.txt")
-            .is_some_and(|uid| root.host.committed(&uid).as_deref() == Some(&b"sun"[..]))
+    eventually("the new folder and its file land on Drive", || {
+        on_drive(&f, "trip/day1.txt", b"sun")
     });
 }
 
 #[test]
-fn an_edit_of_a_hydrated_file_is_committed() {
+fn an_edit_of_a_hydrated_file_lands_on_drive() {
     let f = Fixture::new();
     let root = root(&f);
     list(&root.path);
     let a = root.path.join("a.txt");
-    let uid = uid_of(&f, "", "a.txt").unwrap();
+    assert!(uid_of(&f, "", "a.txt").is_some(), "a.txt is listed");
     // Appending hydrates the file first, then writes, which takes it out of
     // sync.
     // `raw_arg`: cmd does not read the backslash escapes `arg` would add
@@ -322,7 +325,7 @@ fn an_edit_of_a_hydrated_file_is_committed() {
         .status()
         .unwrap();
     assert!(status.success());
-    eventually("the edit is committed", || {
-        root.host.committed(&uid).as_deref() == Some(&b"alphamore\r\n"[..])
+    eventually("the edit lands on Drive", || {
+        on_drive(&f, "a.txt", b"alphamore\r\n")
     });
 }
