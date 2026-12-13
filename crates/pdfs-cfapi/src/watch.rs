@@ -64,7 +64,7 @@ enum Settled {
 }
 
 /// A handle closed on drop.
-struct Owned(HANDLE);
+pub(crate) struct Owned(pub(crate) HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -76,7 +76,7 @@ impl Drop for Owned {
 /// Open `path` for reading its placeholder state and updating it, with only
 /// readers allowed alongside: a writer still holding it fails this with a
 /// sharing violation.
-fn open(path: &Path) -> windows::core::Result<Owned> {
+pub(crate) fn open(path: &Path) -> windows::core::Result<Owned> {
     let wide_path = wide(path);
     // SAFETY: a NUL-terminated wide path; the handle is owned by `Owned`.
     let handle = unsafe {
@@ -95,7 +95,9 @@ fn open(path: &Path) -> windows::core::Result<Owned> {
 
 /// The placeholder state of the open item: `None` for an item that is no
 /// placeholder. The identity is `None` for one this provider did not write.
-fn placeholder_state(handle: &Owned) -> windows::core::Result<Option<(bool, Option<Identity>)>> {
+pub(crate) fn placeholder_state(
+    handle: &Owned,
+) -> windows::core::Result<Option<(bool, Option<Identity>)>> {
     let mut buffer = vec![0u64; (size_of::<CF_PLACEHOLDER_BASIC_INFO>() + MAX_LEN) / 8 + 1];
     // SAFETY: the buffer is large enough for the info and the longest
     // identity, and aligned for the struct.

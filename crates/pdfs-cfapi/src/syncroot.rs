@@ -328,6 +328,42 @@ unsafe extern "system" fn on_fetch_placeholders<H: ReadsHost + ListingsHost, L>(
     transfer_placeholders(info, &items, status);
 }
 
+/// The metadata a placeholder for `identity` shows: its times and size.
+pub(crate) fn fs_metadata(identity: &Identity, is_dir: bool) -> CF_FS_METADATA {
+    // SAFETY: a plain C struct, valid when zeroed.
+    let mut metadata: CF_FS_METADATA = unsafe { std::mem::zeroed() };
+    let time = filetime(identity.mtime);
+    let basic = &mut metadata.BasicInfo;
+    basic.CreationTime = time;
+    basic.LastAccessTime = time;
+    basic.LastWriteTime = time;
+    basic.ChangeTime = time;
+    basic.FileAttributes = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY.0
+    } else {
+        FILE_ATTRIBUTE_NORMAL.0
+    };
+    metadata.FileSize = identity.size as i64;
+    metadata
+}
+
+/// What makes the placeholder `item`, named `name` (wide, NUL-terminated),
+/// carrying `identity` (encoded). Both must outlive its use.
+pub(crate) fn create_info(
+    item: &Placeholder,
+    name: &[u16],
+    identity: &[u8],
+) -> CF_PLACEHOLDER_CREATE_INFO {
+    // SAFETY: a plain C struct, valid when zeroed.
+    let mut create: CF_PLACEHOLDER_CREATE_INFO = unsafe { std::mem::zeroed() };
+    create.RelativeFileName = PCWSTR(name.as_ptr());
+    create.FsMetadata = fs_metadata(&item.identity, item.is_dir);
+    create.FileIdentity = identity.as_ptr() as *const c_void;
+    create.FileIdentityLength = identity.len() as u32;
+    create.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+    create
+}
+
 /// Answer a `FETCH_PLACEHOLDERS` with `items`, and mark the folder whole so
 /// Windows does not ask again.
 fn transfer_placeholders(info: &CF_CALLBACK_INFO, items: &[Placeholder], status: NTSTATUS) {
@@ -337,27 +373,7 @@ fn transfer_placeholders(info: &CF_CALLBACK_INFO, items: &[Placeholder], status:
         .iter()
         .zip(&names)
         .zip(&identities)
-        .map(|((item, name), identity)| {
-            // SAFETY: a plain C struct, valid when zeroed.
-            let mut create: CF_PLACEHOLDER_CREATE_INFO = unsafe { std::mem::zeroed() };
-            create.RelativeFileName = PCWSTR(name.as_ptr());
-            let time = filetime(item.identity.mtime);
-            let basic = &mut create.FsMetadata.BasicInfo;
-            basic.CreationTime = time;
-            basic.LastAccessTime = time;
-            basic.LastWriteTime = time;
-            basic.ChangeTime = time;
-            basic.FileAttributes = if item.is_dir {
-                FILE_ATTRIBUTE_DIRECTORY.0
-            } else {
-                FILE_ATTRIBUTE_NORMAL.0
-            };
-            create.FsMetadata.FileSize = item.identity.size as i64;
-            create.FileIdentity = identity.as_ptr() as *const c_void;
-            create.FileIdentityLength = identity.len() as u32;
-            create.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
-            create
-        })
+        .map(|((item, name), identity)| create_info(item, name, identity))
         .collect();
     let op = operation(info, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
     // SAFETY: a plain C struct, valid when zeroed; writing a union field is

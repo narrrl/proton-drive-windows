@@ -208,7 +208,7 @@ impl Provider<StandaloneHost> {
     }
 }
 
-fn placeholder(node: &Node, local: &str) -> Placeholder {
+pub(crate) fn placeholder(node: &Node, local: &str) -> Placeholder {
     let (is_dir, size) = match &node.kind {
         NodeKind::Folder => (true, 0),
         NodeKind::File { claimed_size, .. } => {

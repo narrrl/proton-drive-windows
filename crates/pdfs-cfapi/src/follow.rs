@@ -1,0 +1,261 @@
+//! Changes made on Drive, applied to a sync root on disk.
+//!
+//! [`Follow`] polls a [`Remote`] and applies each [`Change`] to the root: a
+//! new placeholder (`CfCreatePlaceholders`), a placeholder that stands for a
+//! new identity (`CfUpdatePlaceholder`, dehydrating stale bytes), a move or a
+//! removal. Windows sends no callback for I/O by the process that connected
+//! the root, so none of these comes back as a local change; the watch sees
+//! them as placeholders in sync and leaves them.
+//!
+//! What the user has not committed yet is never overwritten or removed: a
+//! file out of sync, or an item that is no placeholder of ours, stays as it
+//! is, and its commit decides what Drive keeps. A file another process holds
+//! open for writing is left as well, and its next commit is checked against
+//! the revision it was made from.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use pdfs_vfs::listings::ListingsHost;
+use pdfs_vfs::reads::ReadsHost;
+use tracing::{debug, warn};
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
+use windows::Win32::Storage::CloudFilters::*;
+use windows::core::{HRESULT, PCWSTR};
+
+use crate::identity::Identity;
+use crate::provider::Placeholder;
+use crate::remote::{Change, RefreshAction, Remote, refresh_action};
+use crate::syncroot::{create_info, fs_metadata, wide};
+use crate::watch::{open, placeholder_state};
+
+/// The changes of a sync root, applied as they come. Stops on drop.
+pub struct Follow {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Follow {
+    /// Poll `remote` every `every` and apply what it reports to the sync root
+    /// at `root`.
+    pub fn start<H: ReadsHost + ListingsHost + Send + Sync + 'static>(
+        root: &Path,
+        mut remote: Remote<H>,
+        every: Duration,
+    ) -> Follow {
+        let stop = Arc::new(AtomicBool::new(false));
+        let root = root.to_path_buf();
+        let thread = {
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("cfapi-follow".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        match remote.poll(&mut |change| apply(&root, change)) {
+                            Ok(0) => {}
+                            Ok(applied) => debug!(applied, "applied changes from Drive"),
+                            Err(error) => warn!(?error, "following Drive's changes stopped short"),
+                        }
+                        std::thread::park_timeout(every);
+                    }
+                })
+                .expect("spawn the follow thread")
+        };
+        Follow {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Follow {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+fn at(root: &Path, names: &[String]) -> PathBuf {
+    names
+        .iter()
+        .fold(root.to_path_buf(), |path, name| path.join(name))
+}
+
+/// Apply one change to the sync root at `root`.
+pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
+    match change {
+        Change::Create { folder, item } => create(&at(root, folder), item),
+        Change::Refresh {
+            path,
+            identity,
+            is_dir,
+            dehydrate,
+        } => {
+            let target = at(root, path);
+            if std::fs::symlink_metadata(&target).is_err() {
+                // Made in the tree but not on disk: the last try stopped
+                // between the two.
+                let Some((name, folder)) = path.split_last() else {
+                    return Ok(());
+                };
+                return create(
+                    &at(root, folder),
+                    &Placeholder {
+                        name: name.clone(),
+                        identity: identity.clone(),
+                        is_dir: *is_dir,
+                    },
+                );
+            }
+            refresh(&target, identity, *is_dir, *dehydrate)
+        }
+        Change::Move { from, to } => {
+            let (from, to) = (at(root, from), at(root, to));
+            if std::fs::symlink_metadata(&from).is_err() {
+                return Ok(());
+            }
+            // A rename takes a placeholder out of sync, even ours: put back
+            // what it was, or the watch would take it for a local edit.
+            let was_in_sync = matches!(
+                open(&from).map(|handle| placeholder_state(&handle)),
+                Ok(Ok(Some((true, _))))
+            );
+            std::fs::rename(&from, &to)
+                .map_err(|error| format!("moving {} failed: {error}", from.display()))?;
+            if was_in_sync {
+                mark_in_sync(&to)
+                    .map_err(|error| format!("marking {} in sync failed: {error}", to.display()))?;
+            }
+            Ok(())
+        }
+        Change::Remove { path } => remove(&at(root, path)),
+    }
+}
+
+/// Make the placeholder `item` in `folder`, unless it is there already. A
+/// folder not on disk is left: Windows lists it when it is opened.
+fn create(folder: &Path, item: &Placeholder) -> Result<(), String> {
+    if !folder.is_dir() || std::fs::symlink_metadata(folder.join(&item.name)).is_ok() {
+        return Ok(());
+    }
+    let name = wide(&item.name);
+    let identity = item.identity.encode();
+    let mut infos = [create_info(item, &name, &identity)];
+    // A folder made here is populated on its first listing, as any.
+    let base = wide(folder);
+    // SAFETY: every pointer in the info is to a live local.
+    unsafe { CfCreatePlaceholders(PCWSTR(base.as_ptr()), &mut infos, CF_CREATE_FLAG_NONE, None) }
+        .map_err(|error| format!("making {} failed: {error}", item.name))
+}
+
+/// Make the placeholder at `path` stand for `identity`.
+fn refresh(path: &Path, identity: &Identity, is_dir: bool, dehydrate: bool) -> Result<(), String> {
+    let handle = match open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_SHARING_VIOLATION.0) => {
+            warn!(path = %path.display(), "a file open for writing keeps its placeholder as it is");
+            return Ok(());
+        }
+        Err(error) => return Err(format!("opening {} failed: {error}", path.display())),
+    };
+    let (in_sync, on_disk) = match placeholder_state(&handle) {
+        Ok(Some(state)) => state,
+        // Not a placeholder: an item the user made, not settled yet.
+        Ok(None) => {
+            warn!(path = %path.display(), "an item made here keeps its place over Drive's");
+            return Ok(());
+        }
+        Err(error) => return Err(format!("reading {} failed: {error}", path.display())),
+    };
+    let action = refresh_action(on_disk.as_ref(), in_sync, identity, is_dir, dehydrate);
+    debug!(path = %path.display(), ?action, "refreshing a placeholder");
+    let flags = match action {
+        RefreshAction::Nothing => return Ok(()),
+        RefreshAction::Leave => {
+            warn!(path = %path.display(), "a local edit keeps the file as it is");
+            return Ok(());
+        }
+        RefreshAction::Update => CF_UPDATE_FLAG_MARK_IN_SYNC,
+        RefreshAction::UpdateAndDehydrate => CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DEHYDRATE,
+    };
+    update(handle.0, identity, is_dir, flags)
+        .map_err(|error| format!("updating {} failed: {error}", path.display()))
+}
+
+fn update(
+    handle: HANDLE,
+    identity: &Identity,
+    is_dir: bool,
+    flags: CF_UPDATE_FLAGS,
+) -> windows::core::Result<()> {
+    let metadata = fs_metadata(identity, is_dir);
+    let bytes = identity.encode();
+    // SAFETY: the metadata and identity outlive the synchronous call.
+    unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            Some(&metadata),
+            Some(bytes.as_ptr() as *const std::ffi::c_void),
+            bytes.len() as u32,
+            None,
+            flags,
+            None,
+            None,
+        )
+    }
+}
+
+fn mark_in_sync(path: &Path) -> windows::core::Result<()> {
+    let handle = open(path)?;
+    // SAFETY: the handle is open for the call.
+    unsafe {
+        CfSetInSyncState(
+            handle.0,
+            CF_IN_SYNC_STATE_IN_SYNC,
+            CF_SET_IN_SYNC_FLAG_NONE,
+            None,
+        )
+    }
+}
+
+/// Take `path` out of the root, unless it, or something in it, holds what
+/// the user has not committed.
+fn remove(path: &Path) -> Result<(), String> {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if !all_in_sync(path) {
+        warn!(path = %path.display(), "an item gone from Drive keeps local changes; left in place");
+        return Ok(());
+    }
+    let removed = if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.map_err(|error| format!("removing {} failed: {error}", path.display()))
+}
+
+/// Whether `path` and everything below it are placeholders of ours in sync.
+fn all_in_sync(path: &Path) -> bool {
+    let in_sync = match open(path).map(|handle| placeholder_state(&handle)) {
+        Ok(Ok(Some((in_sync, Some(_))))) => in_sync,
+        _ => false,
+    };
+    if !in_sync {
+        return false;
+    }
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .all(|entry| all_in_sync(&entry.path())),
+        // A file.
+        Err(_) => true,
+    }
+}

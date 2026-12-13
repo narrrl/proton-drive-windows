@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use pdfs_cfapi::follow::Follow;
 use pdfs_cfapi::syncroot::{self, Connection};
 use pdfs_cfapi::test_support::{Fixture, TempDir};
-use pdfs_cfapi::{Local, StandaloneHost};
+use pdfs_cfapi::{Local, Remote, StandaloneHost};
 use pdfs_drive::sim::fake_drive::{Entry, Faults};
 use pdfs_vfs::standalone::{DrainWorkers, DriveHost};
 use proton_drive_rs::proton_sdk::ids::NodeUid;
@@ -328,4 +329,50 @@ fn an_edit_of_a_hydrated_file_lands_on_drive() {
     eventually("the edit lands on Drive", || {
         on_drive(&f, "a.txt", b"alphamore\r\n")
     });
+}
+
+#[test]
+fn changes_on_drive_show_in_the_root() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    let remote = Remote::open(
+        f.provider.clone(),
+        Arc::new(f.client.clone()),
+        f.rt.handle().clone(),
+    )
+    .expect("follow the fake Drive");
+    let _follow = Follow::start(&root.path, remote, Duration::from_millis(200));
+    let out = TempDir::new("out");
+    let a = root.path.join("a.txt");
+    assert_eq!(fetch(&a, &out.0), b"alpha");
+
+    f.drive.device().write("remote.txt", b"from elsewhere");
+    let made = root.path.join("remote.txt");
+    eventually("a file made on Drive shows", || made.exists());
+    assert_eq!(fetch(&made, &out.0), b"from elsewhere");
+
+    // A hydrated file edited elsewhere drops its old bytes and reads the
+    // new ones.
+    f.drive.device().write("a.txt", b"alpha, changed elsewhere");
+    eventually("the edit shows", || {
+        std::fs::metadata(&a).ok().map(|m| m.len()) == Some(24)
+    });
+    assert_eq!(fetch(&a, &out.0), b"alpha, changed elsewhere");
+
+    f.drive.device().rename("remote.txt", "moved?.txt");
+    let moved = root.path.join("moved？.txt");
+    eventually("a rename on Drive moves the placeholder", || {
+        moved.exists() && !made.exists()
+    });
+
+    f.drive.device().trash("moved?.txt");
+    eventually("a trash on Drive removes it", || !moved.exists());
+
+    f.drive.device().mkdir("trip");
+    f.drive.device().write("trip/day1.txt", b"sun");
+    let trip = root.path.join("trip");
+    eventually("a folder made on Drive shows", || trip.is_dir());
+    list(&trip);
+    assert_eq!(fetch(&trip.join("day1.txt"), &out.0), b"sun");
 }
