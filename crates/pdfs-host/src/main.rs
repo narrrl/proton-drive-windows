@@ -11,6 +11,9 @@
 //! `%LOCALAPPDATA%`.
 
 mod account;
+mod cli;
+#[cfg(windows)]
+mod control;
 #[cfg(windows)]
 mod link;
 mod log;
@@ -26,7 +29,11 @@ use anyhow::{Result, bail};
 const USAGE: &str = "\
 usage: pdfs-host [run] [--root <folder>]
        pdfs-host login [--server <url>] [<username>]
-       pdfs-host logout";
+       pdfs-host logout
+       pdfs-host status
+       pdfs-host pin <path>
+       pdfs-host unpin <path>
+       pdfs-host pins";
 
 enum Command {
     Run {
@@ -37,6 +44,14 @@ enum Command {
         username: Option<String>,
     },
     Logout,
+    Status,
+    Pin {
+        path: String,
+    },
+    Unpin {
+        path: String,
+    },
+    Pins,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
@@ -49,7 +64,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
             "--root" => root = args.next().map(PathBuf::from),
             "--server" => server = args.next(),
             "-h" | "--help" => bail!("{USAGE}"),
-            _ if command.is_none() && matches!(arg.as_str(), "run" | "login" | "logout") => {
+            _ if command.is_none()
+                && matches!(
+                    arg.as_str(),
+                    "run" | "login" | "logout" | "status" | "pin" | "unpin" | "pins"
+                ) =>
+            {
                 command = Some(arg)
             }
             _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
@@ -64,6 +84,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
         },
         "logout" if !too_many(0) && root.is_none() && server.is_none() => Command::Logout,
         "run" if !too_many(0) && server.is_none() => Command::Run { root },
+        _ if root.is_some() || server.is_some() => bail!("{USAGE}"),
+        "status" if positional.is_empty() => Command::Status,
+        "pins" if positional.is_empty() => Command::Pins,
+        "pin" if positional.len() == 1 => Command::Pin {
+            path: positional.remove(0),
+        },
+        "unpin" if positional.len() == 1 => Command::Unpin {
+            path: positional.remove(0),
+        },
         _ => bail!("{USAGE}"),
     })
 }
@@ -80,6 +109,10 @@ fn main() -> Result<()> {
             log::to_stderr();
             account::logout()
         }
+        Command::Status => cli::status(&dirs),
+        Command::Pins => cli::pins(&dirs),
+        Command::Pin { path } => cli::pin(&dirs, path, true),
+        Command::Unpin { path } => cli::pin(&dirs, path, false),
         Command::Run { root } => {
             log::to_file(&dirs.state_dir())?;
             serve(&dirs, root)
@@ -138,5 +171,17 @@ mod tests {
         assert!(parse(args("run --server x")).is_err());
         assert!(parse(args("login a b")).is_err());
         assert!(parse(args("--verbose")).is_err());
+        assert!(parse(args("pin")).is_err());
+        assert!(parse(args("pin a --root x")).is_err());
+    }
+
+    #[test]
+    fn pin_takes_one_path() {
+        assert!(matches!(parse(args("pin docs")), Ok(Command::Pin { path }) if path == "docs"));
+        assert!(matches!(
+            parse(args("unpin a.txt")),
+            Ok(Command::Unpin { .. })
+        ));
+        assert!(matches!(parse(args("status")), Ok(Command::Status)));
     }
 }

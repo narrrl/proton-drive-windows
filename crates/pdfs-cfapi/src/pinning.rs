@@ -75,6 +75,10 @@ pub(crate) fn state(handle: &Owned) -> windows::core::Result<Option<State>> {
     }))
 }
 
+fn state_of(handle: &Owned, path: &Path) -> Result<Option<State>, String> {
+    state(handle).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Pin states of one sync root.
 #[derive(Clone)]
 pub struct Pins {
@@ -103,6 +107,35 @@ impl Pins {
             }
             _ => Pin::Unspecified,
         })
+    }
+
+    /// Set the pin state of `path`, and of what it holds, as Explorer's menu
+    /// does, then apply it. Returns the placeholder's identity.
+    pub fn set(&self, path: &Path, pin: Pin) -> Result<Identity, String> {
+        let state = match pin {
+            Pin::Pinned => CF_PIN_STATE_PINNED,
+            Pin::Unpinned => CF_PIN_STATE_UNPINNED,
+            Pin::Excluded => CF_PIN_STATE_EXCLUDED,
+            Pin::Inherit => CF_PIN_STATE_INHERIT,
+            Pin::Unspecified => CF_PIN_STATE_UNSPECIFIED,
+        };
+        let identity = {
+            let handle = open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let Some(identity) = state_of(&handle, path)?.and_then(|st| st.identity) else {
+                return Err(format!("{} is not an item of Proton Drive", path.display()));
+            };
+            let flags = if path.is_dir() {
+                CF_SET_PIN_FLAG_RECURSE
+            } else {
+                CF_SET_PIN_FLAG_NONE
+            };
+            // SAFETY: the handle is open for the call.
+            unsafe { CfSetPinState(handle.0, state, flags, None) }
+                .map_err(|e| format!("setting the pin state of {} failed: {e}", path.display()))?;
+            identity
+        };
+        self.apply(path)?;
+        Ok(identity)
     }
 
     /// Bring `path`, and what it holds, in line with the pin state that holds
