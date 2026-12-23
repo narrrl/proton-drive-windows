@@ -33,5 +33,8 @@ those changes.
 
 ### Fixed
 
+- **A fresh checkout builds again.** The shared crates followed the Linux client's `main`, which had
+  moved on. They are pinned to one commit now, `Cargo.lock` is checked in, and the SDK is
+  proton-sdk 0.18.
 - **A restarted host knows the files it made before.** After a restart, deletes, renames and
   edits of earlier files were refused, and changes on Drive in their folders were left out ([#9](https://github.com/narrrl/proton-drive-windows/pull/9)).

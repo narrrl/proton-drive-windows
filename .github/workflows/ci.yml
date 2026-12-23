@@ -36,10 +36,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Lints
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
       - name: Unit tests
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --locked --all-features
 
   # The sync root itself: register, list and hydrate on a real NTFS volume.
   windows:
@@ -58,10 +58,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lints
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --all-features -- --nocapture
+        run: cargo test --workspace --locked --all-features -- --nocapture
 
       # With no session stored, the host says how to sign in. This reads
       # Credential Manager through the keyring store, as a real start does.
@@ -70,7 +70,7 @@ jobs:
         env:
           PDFS_INSTANCE: ci
         run: |
-          $out = cargo run -q -p pdfs-host -- --root "$env:RUNNER_TEMP\root" 2>&1 | Out-String
+          $out = cargo run -q --locked -p pdfs-host -- --root "$env:RUNNER_TEMP\root" 2>&1 | Out-String
           Write-Output $out
           if ($LASTEXITCODE -eq 0) { throw "pdfs-host started without a session" }
           if ($out -notmatch 'pdfs-host login') { throw "pdfs-host did not say how to sign in" }
