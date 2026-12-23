@@ -23,8 +23,10 @@ cd proton-drive-windows
 cargo build --workspace
 ```
 
-The shared crates come from proton-drive-linux's `main` as git dependencies. `Cargo.lock` is not
-checked in, so `cargo update` picks up their latest `main`:
+The shared crates come from proton-drive-linux as git dependencies, pinned to one commit by `rev` in
+`Cargo.toml`. `Cargo.lock` is checked in, and CI builds with `--locked`, so every build uses the
+same code. To move to a newer Linux client, set the new commit in all four `rev`s, keep
+`proton-drive-rs` at the version that commit uses, and commit the updated lockfile:
 
 ```powershell
 cargo update -p pdfs-core -p pdfs-drive -p pdfs-store -p pdfs-vfs

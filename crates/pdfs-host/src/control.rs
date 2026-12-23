@@ -208,6 +208,8 @@ pub fn answer(served: &Served, request: Request) -> Response {
                 paused_until: None,
                 session_expired: false,
                 tokens_unsaved: pdfs_core::auth::tokens_unsaved(),
+                // The host does not start without its root.
+                root_error: None,
                 version: env!("CARGO_PKG_VERSION").to_owned(),
             }
         }

@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-cargo build --release -p pdfs-host
+cargo build --release --locked -p pdfs-host
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
 $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
