@@ -34,6 +34,26 @@ use crate::scan::{self, Behind};
 use crate::syncroot::{create_info, fs_metadata, wide};
 use crate::watch::{open, placeholder_state};
 
+/// What the follower waits for.
+#[derive(Clone)]
+pub struct Gate {
+    /// Set once what changed here while the host was not running is known
+    /// ([`crate::syncroot::Connection::scanned`]). Before that, a change from
+    /// Drive would be shown over it.
+    pub ready: Arc<AtomicBool>,
+    /// Set while the user paused: Drive's changes wait.
+    pub held: Arc<AtomicBool>,
+}
+
+impl Gate {
+    pub fn open() -> Gate {
+        Gate {
+            ready: Arc::new(AtomicBool::new(true)),
+            held: Arc::default(),
+        }
+    }
+}
+
 /// The changes of a sync root, applied as they come. Stops on drop.
 pub struct Follow {
     stop: Arc<AtomicBool>,
@@ -48,18 +68,15 @@ impl Follow {
         remote: Remote<H>,
         every: Duration,
     ) -> Follow {
-        Self::start_after(root, remote, every, Arc::new(AtomicBool::new(true)))
+        Self::start_behind(root, remote, every, Gate::open())
     }
 
-    /// [`Follow::start`], but not before `ready` is set: what changed here
-    /// while the host was not running has to be known first
-    /// ([`crate::syncroot::Connection::scanned`]), or a change from Drive
-    /// would be shown over it.
-    pub fn start_after<H: ReadsHost + ListingsHost + Send + Sync + 'static>(
+    /// [`Follow::start`], but only while `gate` lets it.
+    pub fn start_behind<H: ReadsHost + ListingsHost + Send + Sync + 'static>(
         root: &Path,
         mut remote: Remote<H>,
         every: Duration,
-        ready: Arc<AtomicBool>,
+        gate: Gate,
     ) -> Follow {
         let stop = Arc::new(AtomicBool::new(false));
         let pins = Pins::new(root, populate(remote.provider().clone()));
@@ -69,12 +86,16 @@ impl Follow {
             std::thread::Builder::new()
                 .name("cfapi-follow".into())
                 .spawn(move || {
-                    while !ready.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                    while !gate.ready.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
                         std::thread::park_timeout(Duration::from_millis(100));
                     }
                     let db = remote.provider().parts().db.clone();
                     let mut showing = scan::behind(&db) != Behind::Nothing;
                     while !stop.load(Ordering::SeqCst) {
+                        if gate.held.load(Ordering::SeqCst) {
+                            std::thread::park_timeout(every);
+                            continue;
+                        }
                         let applied = remote.poll(&mut |change| {
                             if !showing {
                                 scan::set_showing(&db, true).map_err(|e| e.to_string())?;

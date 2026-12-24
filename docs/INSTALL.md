@@ -12,8 +12,7 @@
 
 - Windows 10 version 1809 or newer, or Windows 11, on x64.
 - An NTFS volume for the folder. Cloud Files does not work on FAT32, exFAT or network drives.
-- A Proton account. A self-hosted [Axion](https://github.com/narrrl/axion) server works with
-  `pdfs-host login --server <url>`.
+- A Proton account.
 
 ## The installer
 
@@ -25,7 +24,7 @@ There is no release yet. Every CI run on `main` builds the installer and keeps i
 2. Under **Artifacts**, download `pdfs-host-msi` and unzip it.
 3. Run `pdfs-host.msi`. It is not signed yet, so SmartScreen says "Windows protected your PC":
    choose **More info → Run anyway**.
-4. Open **Proton Drive sign-in** from the Start menu and sign in
+4. Sign in, in the window that opens at the end
    ([Getting started](GETTING_STARTED.md#2-sign-in)).
 
 For a silent install, which also does not start the host at the end:
@@ -41,9 +40,9 @@ users of the machine.
 
 | What | Where |
 |---|---|
-| `pdfs-host.exe` (commands, with a console) and `pdfs-hostw.exe` (the host, with no window) | `%LOCALAPPDATA%\Programs\Proton Drive (pdfs)` |
+| `pdfs-host.exe` (commands, with a console) and `pdfs-hostw.exe` (the host, with the icon in the notification area) | `%LOCALAPPDATA%\Programs\Proton Drive (pdfs)` |
 | Start at sign-in | `Proton Drive (pdfs)` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
-| Start menu | **Proton Drive** starts the host, **Proton Drive sign-in** runs `pdfs-host login` |
+| Start menu | **Proton Drive** opens the folder, or the sign-in window |
 | Install markers | `HKCU\Software\narl\pdfs` |
 
 Your files, the local database, the cache and the log are not part of the install. Where they

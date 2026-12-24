@@ -14,6 +14,7 @@ wix build packaging\wix\pdfs-host.wxs `
     -arch x64 `
     -d "Version=$version" `
     -d "BinDir=$target\release" `
+    -d "IconFile=crates\pdfs-host\icons\app.ico" `
     -o "$target\pdfs-host.msi"
 if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 Write-Output "$target\pdfs-host.msi"

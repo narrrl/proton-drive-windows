@@ -19,16 +19,22 @@ Messages and errors are in English. Every command exits with a non-zero status w
 | [`pin`](#pin-and-unpin) | Keep a file or folder on this device |
 | [`unpin`](#pin-and-unpin) | Free a file's or folder's space |
 | [`pins`](#pins) | List what was pinned with `pin` |
+| [`pause`](#pause-and-resume) | Hold changes back |
+| [`resume`](#pause-and-resume) | Let them go on |
 | [`stop`](#stop) | Stop the running host |
+| [`reset`](#reset) | Set the folder of an earlier account aside |
 | [`unregister`](#unregister) | Stop the host and turn the folder back into a plain folder |
 
-`pdfs-hostw.exe` takes no commands. It does what `pdfs-host run` does, with no window, and logs
-only to the [log file](TROUBLESHOOTING.md#the-log). It is what starts at sign-in.
+`pdfs-hostw.exe` takes no commands. It serves the folder with an
+[icon in the notification area](GETTING_STARTED.md#the-icon-in-the-notification-area), and logs
+only to the [log file](TROUBLESHOOTING.md#the-log). Started again while it runs, it opens the
+folder, or the sign-in window when nobody has signed in. With `--background`, which is how it starts
+at sign-in, it opens nothing by itself.
 
 ## login
 
 ```
-pdfs-host login [--server <url>] [<username>]
+pdfs-host login [<username>]
 ```
 
 Signs in and stores the session in Windows Credential Manager. It asks for what it needs:
@@ -39,10 +45,6 @@ Signs in and stores the session in Windows Credential Manager. It asks for what 
 4. The mailbox password, only for an account with a separate one. It is remembered.
 5. A CAPTCHA, only if Proton asks for one. The command prints a link to solve in your browser,
    then waits for Enter.
-
-`--server` signs in to a self-hosted [Axion](https://github.com/narrrl/axion) server instead of
-Proton. The choice is saved in [`config.json`](CONFIGURATION.md#configjson) and used from then
-on. A plain `http://` server gets a warning: the session tokens cross the network unencrypted.
 
 When the sign-in succeeds and `pdfs-hostw.exe` sits next to `pdfs-host.exe` (an installed
 copy), the running host is stopped and started again on the new session. A build run from the
@@ -55,7 +57,7 @@ pdfs-host logout
 ```
 
 Removes the session from Credential Manager. A running host keeps its session until it stops;
-run [`stop`](#stop) as well.
+run [`stop`](#stop) as well, or use **Sign out** in the icon's menu, which does both.
 
 ## run
 
@@ -96,6 +98,7 @@ Waiting:  2 uploads, 0 other changes
   it; Windows keeps those in the files themselves.
 - **Waiting** counts changes queued but not on Drive yet: uploads of new and edited files, and
   other changes (new folders, renames, moves, deletes).
+- **Paused** shows only while the sync is [paused](#pause-and-resume).
 - **Failing** shows only when changes keep failing or Drive did not take them: how many, and why
   one of them failed. They are tried again.
 
@@ -132,6 +135,17 @@ pdfs-host pins
 Lists what was pinned with `pin`, by its path below the Proton Drive folder. Items pinned in
 Explorer are kept as well, but are not listed yet.
 
+## pause and resume
+
+```
+pdfs-host pause
+pdfs-host resume
+```
+
+`pause` holds changes back in both directions: what changes in the folder waits in the queue, and
+what changes on Drive does not show. Files that are online only still open. The pause lasts until
+`resume`, also over a restart. The icon's menu has the same.
+
 ## stop
 
 ```
@@ -141,6 +155,20 @@ pdfs-host stop
 Asks the running host to stop, and waits up to 60 seconds until it has. Prints
 `pdfs-host is not running.` when none runs. It starts again at the next sign-in to Windows, or
 with **Proton Drive** from the Start menu.
+
+## reset
+
+```
+pdfs-host reset
+```
+
+The folder on this device belongs to the account that first used it, and the host refuses to serve
+it for another one. `reset` stops the host, renames the folder to `Proton Drive (earlier account)`,
+and removes the local database and cache, so the next start makes a new folder. Nothing changes on
+Drive. Downloaded files stay in the renamed folder; files that were online only do not open there.
+
+It refuses while changes of the earlier account are not uploaded. The icon's menu has the same as
+**Use this account here**.
 
 ## unregister
 

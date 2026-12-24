@@ -115,15 +115,34 @@ jobs:
           }
           $start = (Get-ItemProperty $run).'Proton Drive (pdfs)'
           if ($start -notlike '*pdfs-hostw.exe*') { throw "no start at sign-in: $start" }
-          foreach ($link in 'Proton Drive.lnk', 'Proton Drive sign-in.lnk') {
-            if (-not (Test-Path (Join-Path $menu $link))) { throw "no Start menu entry $link" }
-          }
+          if ($start -notlike '*--background') { throw "the start at sign-in opens a window: $start" }
+          if (-not (Test-Path (Join-Path $menu 'Proton Drive.lnk'))) { throw 'no Start menu entry' }
 
           # Nobody has signed in: the console says the host is not running,
-          # and the windowless host ends and says why in its log.
+          # and the windowless host stays, says why in its log, and shows the
+          # sign-in window once the user opens the app.
           $out = & (Join-Path $dir 'pdfs-host.exe') status 2>&1 | Out-String
           if ($out -notmatch 'not running') { throw "status: $out" }
-          $p = Start-Process (Join-Path $dir 'pdfs-hostw.exe') -Wait -PassThru
+          Add-Type -Namespace Win -Name User -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);'
+          $signIn = { [Win.User]::FindWindow('#32770', 'Sign in to Proton Drive') -ne [IntPtr]::Zero }
+          $hostw = Start-Process (Join-Path $dir 'pdfs-hostw.exe') -PassThru -ArgumentList '--background'
+          Start-Sleep 8
+          if ($hostw.HasExited) { throw "the windowless host ended: $($hostw.ExitCode)" }
+          if (& $signIn) { throw 'the start at sign-in opened a window' }
+          Start-Process (Join-Path $dir 'pdfs-hostw.exe') -Wait
+          for ($n = 0; $n -lt 20 -and -not (& $signIn); $n++) { Start-Sleep -Milliseconds 500 }
+          $shown = & $signIn
+          Start-Sleep 1
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $at = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $picture = New-Object System.Drawing.Bitmap $at.Width, $at.Height
+            [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+            $picture.Save((Join-Path $PWD 'target\sign-in.png'))
+          } catch { Write-Output "no picture of the screen: $_" }
+          if (-not $shown) { throw 'opening the app did not show the sign-in window' }
+          & (Join-Path $dir 'pdfs-host.exe') stop
+          if (-not $hostw.WaitForExit(20000)) { throw 'the windowless host did not stop' }
           $log = Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter host.log -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $log) { throw 'the windowless host wrote no log' }
           if ((Get-Content $log.FullName -Raw) -notmatch 'pdfs-host login') { throw 'the log does not say to sign in' }
@@ -141,3 +160,10 @@ jobs:
         with:
           name: pdfs-host-msi
           path: target/pdfs-host.msi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sign-in-window
+          path: target/sign-in.png
+          if-no-files-found: ignore
