@@ -89,8 +89,8 @@ cargo test --config ../patch.toml --workspace --all-features
 ```
 
 Patch every shared crate the change touches, and the ones that depend on them. Land the shared
-change first (its CI includes the `windows-core` job), then open the pull request here, whose CI
-takes the shared crates from `main`.
+change first (its CI includes the `windows-core` job), then open the pull request here and move the
+four `rev`s to a commit that has it.
 
 ## Debugging the host
 

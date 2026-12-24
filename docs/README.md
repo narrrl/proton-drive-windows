@@ -31,6 +31,7 @@ The client is a **preview**: see the status note in the [README](../README.md).
 | [Development guide](DEVELOPMENT.md) | Building and running from source, working on the shared crates, building the installer |
 | [Architecture](ARCHITECTURE.md) | The crates, how Cloud Files maps onto the shared services, the host's threads, the control pipe |
 | [Testing](TESTING.md) | Unit tests, the Windows integration tests and the installer check |
+| [Roadmap](ROADMAP.md) | What is left before the first release, and after it |
 | [The Windows plan](https://github.com/narrrl/proton-drive-linux/blob/main/docs/WINDOWS.md) | The steps, what is done, and what Windows turned out to do differently |
 
 Also see [CONTRIBUTING.md](../CONTRIBUTING.md), and [SECURITY.md](../SECURITY.md) to report a
