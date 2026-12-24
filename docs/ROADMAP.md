@@ -40,7 +40,7 @@ In the order that helps most people first:
 | Item | Notes |
 |---|---|
 | A winget package | The app tells about new versions, and the user installs them by hand |
-| Windows for trash, versions and sharing | Today these are commands of `pdfs-host`. Entries in Explorer's menu could come first |
+| Windows for versions and sharing | Today these are commands of `pdfs-host`. Entries in Explorer's menu could come first |
 | "Shared with me" in the folder | Today `pdfs-host shared-get` downloads one file |
 | Synced folders | Sync an ordinary folder such as Documents. `pdfs-sync` is not built for Windows today. Its local side needs Windows file identities and a change watcher |
 | More in the settings window | The folder's place can only be given with `--root` |
@@ -59,7 +59,8 @@ In the order that helps most people first:
 | Settings window | Yes | Cache size, limits and update notice |
 | Bandwidth limits | Yes | Yes |
 | Notice about new versions | Yes | Yes |
-| Sharing, trash, versions, search | Yes | As commands |
+| Trash | Yes | Yes |
+| Sharing, versions, search | Yes | As commands |
 | Activity | Yes | What was sent to Drive |
 | Synced folders and computers | Yes | No |
 | Photos | Yes | No |

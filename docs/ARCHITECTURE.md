@@ -56,9 +56,10 @@ repository's [`docs/WINDOWS.md`](https://github.com/narrrl/proton-drive-linux/bl
 | | `pinning` | Reads and sets pin states, hydrates and dehydrates | Windows |
 | `pdfs-host` | `run` | Starts and stops everything ([§10](#10-the-host-process)) | Windows |
 | | `service` | Runs `run` on a thread behind the icon, and ends and starts it as the user signs in and out | Windows |
-| | `ui` | The notification area icon, its menu, the sign-in window and the settings. `look`, `ico` and `template` hold what they show | Windows; `look`, `ico` and `template` everywhere |
+| | `ui` | The notification area icon, its menu, the sign-in window, the trash and the settings. `look`, `ico` and `template` hold what they show | Windows; `look`, `ico` and `template` everywhere |
 | | `settings` | What the settings window changes, and how sizes and rates are read | every platform |
 | | `activity` | The text of an entry of the activity log | every platform |
+| | `trash` | The text of the trash window | Windows, and tests everywhere |
 | | `update` | The daily check for a newer release, when the user turned it on | Windows, and tests everywhere |
 | | `pause` | The pause the user asked for, kept in the store | Windows |
 | | `control` | The control pipe | Windows |

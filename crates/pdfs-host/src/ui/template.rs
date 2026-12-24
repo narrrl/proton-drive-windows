@@ -2,12 +2,28 @@
 //! resource script. Sizes are dialog units, which follow the font and with it
 //! the display's scale.
 
-/// The window classes of the controls used, by their ordinal.
+/// The window classes of the controls used.
 #[derive(Clone, Copy)]
 pub enum Class {
-    Button = 0x80,
-    Edit = 0x81,
-    Static = 0x82,
+    Button,
+    Edit,
+    Static,
+    /// A list with columns, from the common controls.
+    List,
+}
+
+impl Class {
+    /// The classes of Windows itself go by a number, the others by name.
+    fn put(self, out: &mut Vec<u8>) {
+        let ordinal: u16 = match self {
+            Class::Button => 0x80,
+            Class::Edit => 0x81,
+            Class::Static => 0x82,
+            Class::List => return words(out, "SysListView32"),
+        };
+        out.extend(0xffffu16.to_le_bytes());
+        out.extend(ordinal.to_le_bytes());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,8 +83,7 @@ pub fn dialog(
             out.extend(side.to_le_bytes());
         }
         out.extend(control.id.to_le_bytes());
-        out.extend(0xffffu16.to_le_bytes());
-        out.extend((control.class as u16).to_le_bytes());
+        control.class.put(&mut out);
         words(&mut out, control.text);
         out.extend(0u16.to_le_bytes()); // no creation data
     }

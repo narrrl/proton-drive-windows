@@ -38,6 +38,8 @@ mod services;
 mod settings;
 #[cfg(windows)]
 mod single;
+#[cfg(any(windows, test))]
+mod trash;
 mod ui;
 #[cfg(any(windows, test))]
 mod update;

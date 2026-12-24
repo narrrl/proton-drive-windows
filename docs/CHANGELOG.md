@@ -47,6 +47,8 @@ those changes.
   the Visual C++ redistributable ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
 - **Trash, earlier versions, sharing, public links, "Shared with me", invitations and search** as
   commands of `pdfs-host`. The [command-line reference](CLI.md) has them all.
+- **A trash window,** opened from the icon's menu. It lists what is in the trash and where it was, restores
+  it, and deletes it for good after asking ([#24](https://github.com/narrrl/proton-drive-windows/pull/24)).
 - **A settings window,** opened from the icon's menu. It sets the size of the cache and the bandwidth limits
   without a restart ([#20](https://github.com/narrrl/proton-drive-windows/pull/20), [#23](https://github.com/narrrl/proton-drive-windows/pull/23)).
 - **Bandwidth limits** for uploads and downloads, in the settings or with **`pdfs-host limit`**. Opening

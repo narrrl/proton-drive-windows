@@ -40,8 +40,8 @@ there, and drag the icon out to keep it in view.
 | Attention | A change keeps failing, or the folder is not available. Click it for the reason |
 | Sign in | Nobody is signed in, or Proton ended the session |
 
-A click opens the folder. A right-click opens the menu, with **Recent activity**, pause, sign-out,
-**Settings**, the log and **Quit**. The [settings](CONFIGURATION.md#the-settings-window) hold the size of
+A click opens the folder. A right-click opens the menu, with **Recent activity**, **View the trash**,
+pause, sign-out, **Settings**, the log and **Quit**. The [settings](CONFIGURATION.md#the-settings-window) hold the size of
 the cache, limits for uploads and downloads, and whether the app tells you about new versions.
 
 ## 3. Open your files
@@ -79,6 +79,9 @@ cd "$env:USERPROFILE\Proton Drive"
 Make, edit, rename, move and delete files in the folder as usual. Each change is queued on disk
 first and uploaded in the background. `pdfs-host status` shows how many are waiting. A change made
 on another device shows in the folder within about 15 seconds.
+
+What you delete goes to the trash of Proton Drive. **View the trash** in the icon's menu lists it,
+restores it or deletes it for good.
 
 Some changes are refused, with an error from Explorer:
 

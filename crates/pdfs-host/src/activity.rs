@@ -3,7 +3,7 @@
 use pdfs_core::control::ActivityEntry;
 
 /// How long before `now` something at `time` was.
-fn ago(time: i64, now: i64) -> String {
+pub fn ago(time: i64, now: i64) -> String {
     let count = |n: i64, what: &str| match n {
         1 => format!("1 {what} ago"),
         n => format!("{n} {what}s ago"),

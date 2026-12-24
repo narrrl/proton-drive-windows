@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use pdfs_core::config::AppDirs;
@@ -19,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use super::look::{Action, Item, Look, Standing, cut};
-use super::{ico, settings, signin};
+use super::{ico, settings, signin, trash};
 use crate::activity::line;
 use crate::control::answer;
 use crate::run::End;
@@ -121,9 +122,9 @@ fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESUL
     }
 }
 
-/// Whether the user agrees to `text`.
+/// Whether the user agrees to `text`. Enter alone does not.
 pub fn confirm(owner: HWND, text: &str) -> bool {
-    message(owner, text, MB_OKCANCEL | MB_ICONWARNING) == IDOK
+    message(owner, text, MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) == IDOK
 }
 
 /// `file` as a small icon for the display `hwnd` is on.
@@ -537,6 +538,21 @@ impl Tray {
                     _ => return,
                 };
                 message(self.hwnd, &text, MB_OK | MB_ICONINFORMATION);
+            }
+            Action::Trash => {
+                let Some(served) = served else { return };
+                // The window can stay open for long, and must not keep a
+                // folder served that is about to end.
+                let weak = Arc::downgrade(&served);
+                drop(served);
+                let ask = move |request| match weak.upgrade() {
+                    Some(served) => answer(&served, request),
+                    None => Response::Error {
+                        message: "The folder is not served right now.".into(),
+                        kind: Default::default(),
+                    },
+                };
+                trash::browse(self.hwnd, Arc::new(ask));
             }
             Action::Pause | Action::Resume => {
                 let Some(served) = served else { return };
