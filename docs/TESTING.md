@@ -37,8 +37,8 @@ what happens in the background.
 | Job | Runner | Runs |
 |---|---|---|
 | `linux` | `ubuntu-24.04` | `cargo fmt --check`, clippy with `-D warnings`, the unit tests |
-| `windows` | `windows-2025` | clippy with `-D warnings`, every test, and `pdfs-host` with no session stored |
-| `msi` | `windows-2025` | Builds the installer, installs, checks and uninstalls it, and keeps it as the `pdfs-host-msi` artifact |
+| `windows` | `windows-2025` and `windows-11-arm` | clippy with `-D warnings`, every test, and `pdfs-host` with no session stored |
+| `msi` | `windows-2025` and `windows-11-arm` | Builds the installer, installs, checks and uninstalls it, and keeps it as the `pdfs-host-msi-x64` and `pdfs-host-msi-arm64` artifacts |
 
 The shared crates have their own Windows job in proton-drive-linux (`windows-core`), which tests
 `pdfs-vfs` on `windows-2025`.
