@@ -213,6 +213,10 @@ listed folder on disk and `scan::plan` compares it with the tree. The same happe
 | A placeholder in another place than in the tree | Renamed on Drive |
 | Missing | Put back as an online-only placeholder |
 
+Windows announces a rename before it does it, so for a moment the disk has the old name and the tree the
+new one. Renames announced in the last 10 seconds before a comparison, or during it, are therefore not
+judged; the comparison runs again 15 seconds later.
+
 Nothing is trashed on Drive because it is missing on disk: a folder that was moved away or lost
 would take the whole Drive with it.
 

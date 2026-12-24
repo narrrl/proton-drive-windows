@@ -207,6 +207,19 @@ pub fn plan(shown: &[Shown], look: &Look, behind: Behind) -> Vec<Step> {
     ordered
 }
 
+/// `steps` without the renames, if one of them is of an item in
+/// `being_renamed`: for that one the disk is behind the tree, not ahead, and
+/// the others may count on it. Returns whether the renames stayed.
+pub fn hold_renames(steps: &mut Vec<Step>, being_renamed: &HashSet<NodeUid>) -> bool {
+    let early = steps
+        .iter()
+        .any(|step| matches!(step, Step::Rename { id, .. } if being_renamed.contains(&id.uid)));
+    if early {
+        steps.retain(|step| !matches!(step, Step::Rename { .. }));
+    }
+    !early
+}
+
 /// Renames in an order in which none takes a name another still has to give
 /// up. Two items that swapped names go through a name of their own.
 fn in_order(mut renames: VecDeque<Renamed>) -> Vec<Step> {
@@ -272,6 +285,7 @@ fn missing(shown: &[Shown], look: &Look, on_disk: &HashSet<&NodeUid>) -> Vec<Ste
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::Local;
     use crate::test_support::Fixture;
 
     /// The fake Drive's root and `docs`, listed, and a disk that shows them.
@@ -281,15 +295,10 @@ mod tests {
         _f: Fixture,
     }
 
-    fn both() -> Both {
-        let f = Fixture::new();
-        let root = f.provider.root().clone();
-        let top = f.provider.placeholders(&root).unwrap().items;
-        let docs = top.iter().find(|p| p.name == "docs").unwrap();
-        f.provider.placeholders(&docs.identity.uid).unwrap();
-        let shown = f.provider.shown();
+    /// A disk that shows just what the tree has.
+    fn as_shown(shown: &[Shown]) -> Look {
         let mut look = Look::default();
-        for folder in &shown {
+        for folder in shown {
             look.read.insert(folder.uid.clone(), folder.path.clone());
             for item in folder.items.values() {
                 let mut path = folder.path.clone();
@@ -305,6 +314,17 @@ mod tests {
                 });
             }
         }
+        look
+    }
+
+    fn both() -> Both {
+        let f = Fixture::new();
+        let root = f.provider.root().clone();
+        let top = f.provider.placeholders(&root).unwrap().items;
+        let docs = top.iter().find(|p| p.name == "docs").unwrap();
+        f.provider.placeholders(&docs.identity.uid).unwrap();
+        let shown = f.provider.shown();
+        let look = as_shown(&shown);
         Both { shown, look, _f: f }
     }
 
@@ -429,6 +449,31 @@ mod tests {
             b.plan(Behind::Nothing),
             ["rename a.txt to docs/z.txt", "settle docs/z.txt"]
         );
+    }
+
+    /// Windows announces a rename before it does it, so the tree has the new
+    /// name while the disk still shows the old one.
+    #[test]
+    fn a_rename_windows_has_yet_to_do_is_not_taken_back() {
+        let f = Fixture::new();
+        let local = Local::new(f.provider.parts().clone(), f.drive_host());
+        let top = f.provider.root_identity();
+        let items = f.provider.placeholders(&top.uid).unwrap().items;
+        let docs = &items.iter().find(|p| p.name == "docs").unwrap().identity;
+        let look = as_shown(&f.provider.shown());
+
+        local.scanning(true);
+        local.rename(docs, &top, "papers").unwrap();
+        let planned = || plan(&f.provider.shown(), &look, Behind::Nothing);
+        let mut steps = planned();
+        assert!(matches!(&steps[..], [Step::Rename { name, .. }] if name == "docs"));
+        assert!(!hold_renames(&mut steps, &local.being_renamed()));
+        assert!(steps.is_empty(), "{steps:?}");
+
+        // Windows never did it: a later scan goes by the disk.
+        let mut steps = planned();
+        assert!(hold_renames(&mut steps, &HashSet::new()));
+        assert_eq!(steps.len(), 1);
     }
 
     #[test]
