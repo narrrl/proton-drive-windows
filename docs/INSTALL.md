@@ -48,9 +48,8 @@ users of the machine.
 Your files, the local database, the cache and the log are not part of the install. Where they
 are is in [Configuration](CONFIGURATION.md#file-locations).
 
-There is no entry for Proton Drive in Explorer's navigation pane yet. Windows only shows a
-provider there for an app with package identity, which needs a signed package. Until then, pin
-`%USERPROFILE%\Proton Drive` to Quick access.
+Once somebody has signed in, the host also adds **Proton Drive** to Explorer's navigation pane. The
+uninstaller takes it out again.
 
 ## Updating
 

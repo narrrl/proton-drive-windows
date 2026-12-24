@@ -44,7 +44,8 @@ A click opens the folder. A right-click opens the menu, with pause, sign-out, th
 
 ## 3. Open your files
 
-Open `%USERPROFILE%\Proton Drive` in Explorer (type it in the address bar). It lists My files.
+Choose **Proton Drive** in Explorer's navigation pane, or open `%USERPROFILE%\Proton Drive`. It
+lists My files.
 Explorer's status column shows each item's state:
 
 | Icon | Meaning |

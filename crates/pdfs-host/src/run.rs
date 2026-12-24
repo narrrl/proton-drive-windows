@@ -9,9 +9,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use pdfs_cfapi::follow::{Follow, Gate, populate};
 use pdfs_cfapi::pinning::Pins;
-use pdfs_cfapi::{Local, Provider, Remote, StandaloneHost, syncroot};
+use pdfs_cfapi::shell::{self, Entry};
+use pdfs_cfapi::{Identity, Local, Provider, Remote, StandaloneHost, syncroot};
 use pdfs_core::auth;
-use pdfs_core::config::AppDirs;
+use pdfs_core::config::{AppDirs, app_dir_name};
 use pdfs_core::timestamp::now_secs;
 use pdfs_drive::DriveApi;
 use pdfs_store::cache::ContentCache;
@@ -107,11 +108,29 @@ fn served_root(dirs: &AppDirs) -> Result<PathBuf> {
     }
 }
 
+/// Show the folder at `path` in Explorer's navigation pane. It works without.
+fn announce(path: &Path, root: &Identity) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let icon = std::env::current_exe()
+        .map(|exe| format!("{},0", exe.display()))
+        .unwrap_or_default();
+    let entry = Entry {
+        key: &app_dir_name(),
+        name: &name,
+        version: env!("CARGO_PKG_VERSION"),
+        icon: &icon,
+    };
+    if let Err(error) = shell::announce(path, &entry, root) {
+        warn!(%error, "the folder has no entry in Explorer's navigation pane");
+    }
+}
+
 /// Turn the sync root back into a plain folder. Placeholders whose bytes
 /// were never fetched stay as they are, and open as errors.
 pub fn unregister(dirs: &AppDirs) -> Result<()> {
     let path = served_root(dirs)?;
-    match syncroot::unregister(&path) {
+    let withdrawn = shell::withdraw(&app_dir_name());
+    match syncroot::unregister(&path).or(withdrawn) {
         Ok(()) => println!("{} is no longer a sync root.", path.display()),
         Err(error) => println!("{} was not a sync root: {error}", path.display()),
     }
@@ -165,6 +184,7 @@ impl Account {
                 );
             }
         }
+        let _ = shell::withdraw(&app_dir_name());
         let _ = syncroot::unregister(&root);
         let aside = set_aside(&root).with_context(|| format!("rename {}", root.display()))?;
         let _ = std::fs::remove_file(record);
@@ -310,6 +330,7 @@ pub fn run(
 
     std::fs::create_dir_all(&path)
         .with_context(|| format!("make the sync root {}", path.display()))?;
+    announce(&path, &provider.root_identity());
     syncroot::register(
         &path,
         PROVIDER_NAME,

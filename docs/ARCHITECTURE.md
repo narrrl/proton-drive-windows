@@ -50,6 +50,7 @@ repository's [`docs/WINDOWS.md`](https://github.com/narrrl/proton-drive-linux/bl
 | | `pin` | What a pin state asks of a file | every platform |
 | | `fetch` | How much of a `FETCH_DATA` range to hand over | every platform |
 | | `syncroot` | Registers the root, connects the callbacks, routes them | Windows |
+| | `shell` | The root's entry in Explorer's navigation pane (`StorageProviderSyncRootManager`) | Windows |
 | | `watch` | `ReadDirectoryChangesW` on the root, for what Windows does not report | Windows |
 | | `follow` | Applies `remote`'s changes to the root | Windows |
 | | `pinning` | Reads and sets pin states, hydrates and dehydrates | Windows |

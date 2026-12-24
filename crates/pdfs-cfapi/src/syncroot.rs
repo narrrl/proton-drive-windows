@@ -23,8 +23,7 @@
 //! are found by a watch on the root ([`crate::watch`]) that runs as long as
 //! the connection.
 //!
-//! Not yet handled: the Explorer integration of
-//! `StorageProviderSyncRootManager` (step 8).
+//! The root's entry in Explorer's navigation pane is [`crate::shell`]'s.
 
 use std::collections::HashSet;
 use std::ffi::c_void;

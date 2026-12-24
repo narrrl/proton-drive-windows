@@ -32,6 +32,8 @@ pub mod provider;
 pub mod remote;
 pub mod scan;
 #[cfg(windows)]
+pub mod shell;
+#[cfg(windows)]
 pub mod syncroot;
 #[cfg(windows)]
 pub mod watch;
