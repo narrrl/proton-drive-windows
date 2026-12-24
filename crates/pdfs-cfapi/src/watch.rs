@@ -455,11 +455,18 @@ impl<L: ChangeHost> Settler<L> {
     /// Compare the disk with the tree and bring the two together. Returns the
     /// paths to settle, and whether everything else was done.
     fn scan(&self, tree: &Tree) -> (Vec<PathBuf>, bool) {
+        let outcome = self.compare(tree);
+        self.local.scanning(false);
+        outcome
+    }
+
+    fn compare(&self, tree: &Tree) -> (Vec<PathBuf>, bool) {
         let started = Instant::now();
         let base = PathBuf::from(&self.root);
         let mut behind = scan::behind(self.local.db());
         // Each round goes one folder deeper at the least, or ends.
         for _ in 0..SCAN_ROUNDS {
+            self.local.scanning(true);
             let shown = (tree.shown)();
             let (look, unlisted) = self.look(&tree.root, &shown);
             if self.stop.load(Ordering::SeqCst) {
@@ -476,13 +483,16 @@ impl<L: ChangeHost> Settler<L> {
                 }
                 continue;
             }
-            let steps = scan::plan(&shown, &look, behind);
+            let mut steps = scan::plan(&shown, &look, behind);
+            let mut whole = scan::hold_renames(&mut steps, &self.local.being_renamed());
+            if !whole {
+                debug!("an item is being renamed; renames are compared again later");
+            }
             let moved = matches!(
                 steps.first(),
                 Some(Step::Show(Change::Move { .. } | Change::Remove { .. }))
             );
             let mut paths = Vec::new();
-            let mut whole = true;
             for step in steps {
                 debug!(?step, "the disk and the tree differ");
                 match step {

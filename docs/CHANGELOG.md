@@ -62,6 +62,8 @@ those changes.
 
 ### Fixed
 
+- **A rename made just as the host started could be undone on Drive,** while the folder on the PC kept the
+  new name until the next start ([#22](https://github.com/narrrl/proton-drive-windows/pull/22)).
 - **Fixes from the Linux client for the upload queue.** They cover files that could end up empty, doubled or
   with an old name when a change met an upload or a lost connection, and an edit from another device that
   could be replaced (B119, B352 to B355, B357, B358, B364, B365, B367 and B368 there, and proton-sdk 0.18.1).

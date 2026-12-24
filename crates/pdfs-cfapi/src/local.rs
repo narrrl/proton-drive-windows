@@ -19,8 +19,11 @@
 //! under. Once the create lands, the tree knows the node by the uid Drive gave
 //! it, and [`Local`] finds it through the store's row for the stand-in.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use pdfs_drive::{node_revision_id, node_size, parse_uid};
 use pdfs_store::db::local_lid;
 use pdfs_vfs::files::{FileError, Files, FilesHost, LocalBase};
@@ -32,6 +35,30 @@ use tracing::debug;
 
 use crate::identity::Identity;
 use crate::provider::Parts;
+
+/// How long the disk may take to show a rename after Windows announced it.
+/// Shorter than a scan waits before it starts over, so a rename that never
+/// came is found then.
+const RENAMING: Duration = Duration::from_secs(10);
+
+/// Renames Windows announced and may not have done yet. The tree has the new
+/// name already, so a scan that meets the old one on disk must not take it for
+/// a rename back.
+#[derive(Default)]
+struct Announced {
+    at: HashMap<NodeUid, Instant>,
+    /// When the running scan started to compare. What was announced shortly
+    /// before that still counts, however long the scan takes.
+    since: Option<Instant>,
+}
+
+impl Announced {
+    fn forget_old(&mut self) {
+        let since = self.since.unwrap_or_else(Instant::now);
+        self.at
+            .retain(|_, at| since.saturating_duration_since(*at) < RENAMING);
+    }
+}
 
 /// Why a change from the sync root was refused or failed.
 #[derive(Debug)]
@@ -155,6 +182,7 @@ pub struct Local<H> {
     parts: Parts,
     files: Files<H>,
     namespace: Namespace<H>,
+    announced: Mutex<Announced>,
 }
 
 impl<H, E> Local<H>
@@ -180,6 +208,7 @@ where
                 host,
             ),
             parts,
+            announced: Mutex::default(),
         }
     }
 
@@ -302,7 +331,27 @@ where
         to: &Identity,
         local_name: &str,
     ) -> Result<(), LocalError<E>> {
+        // Before the tree changes: whoever reads the new name there finds this.
+        {
+            let mut announced = self.announced.lock();
+            announced.forget_old();
+            announced.at.insert(id.uid.clone(), Instant::now());
+        }
         self.rename_into(&id.uid, &to.uid, local_name)
+    }
+
+    /// A scan starts to compare the disk with the tree, or is through.
+    pub fn scanning(&self, scanning: bool) {
+        let mut announced = self.announced.lock();
+        announced.since = scanning.then(Instant::now);
+        announced.forget_old();
+    }
+
+    /// The items whose rename Windows announced shortly before the running scan
+    /// started or since, by the uid the tree knows them by.
+    pub fn being_renamed(&self) -> HashSet<NodeUid> {
+        let uids: Vec<NodeUid> = self.announced.lock().at.keys().cloned().collect();
+        uids.iter().map(|uid| self.known_as(uid)).collect()
     }
 
     /// [`Local::rename`] by uids alone.
@@ -551,6 +600,25 @@ mod tests {
         assert_eq!(r.tree_names(&top), ["big.bin", "what?.txt"]);
         let drive = r.drained();
         assert_eq!(drive.keys().collect::<Vec<_>>(), ["big.bin", "what?.txt"]);
+    }
+
+    /// However long a scan takes, it still knows of a rename announced just
+    /// before it started; without a scan, an old one is forgotten.
+    #[test]
+    fn an_announced_rename_counts_for_the_whole_scan() {
+        let r = root();
+        let a = r.item(&r.f.provider.root_identity(), "a.txt");
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        let (Some(announced), Some(started)) = (ago(60), ago(55)) else {
+            return; // The computer started less than a minute ago.
+        };
+        *r.local.announced.lock() = Announced {
+            at: HashMap::from([(a.uid.clone(), announced)]),
+            since: Some(started),
+        };
+        assert_eq!(r.local.being_renamed(), HashSet::from([a.uid]));
+        r.local.scanning(false);
+        assert!(r.local.being_renamed().is_empty());
     }
 
     #[test]
