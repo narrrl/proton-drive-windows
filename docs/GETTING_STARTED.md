@@ -9,20 +9,38 @@ This page takes you from installing to a folder you keep on the device. It assum
 ## 1. Install
 
 Install `pdfs-host.msi` as described in [Installation](INSTALL.md#the-installer). It needs no
-administrator rights. Nothing starts yet, because nobody has signed in.
+administrator rights. At the end, the sign-in window opens.
 
 ## 2. Sign in
 
-Open **Proton Drive sign-in** from the Start menu. A console window asks for:
+Enter your Proton email and password. The window then asks for what your account needs:
 
-- your Proton email and password;
 - the 2FA code, only if your account has two-factor authentication;
 - the mailbox password, only if your account has one;
-- a CAPTCHA, only if Proton asks for one (common on a VPN). The console prints a link. Open it
-  in your browser, solve the CAPTCHA, and press Enter in the console.
+- a CAPTCHA, only if Proton asks for one (common on a VPN). It opens in your browser. Solve it
+  there, and choose **OK** in the window.
 
-The session is stored in Windows Credential Manager. When the sign-in is done, the host starts in
-the background, and it starts again every time you sign in to Windows.
+The session is stored in Windows Credential Manager. When the sign-in is done, your folder opens. The
+host runs in the background from now on, and starts again every time you sign in to Windows.
+
+To sign in later, open **Proton Drive** from the Start menu. `pdfs-host login` does the same in a
+terminal.
+
+### The icon in the notification area
+
+The icon next to the clock shows how things stand. Windows hides new icons at first: click the arrow
+there, and drag the icon out to keep it in view.
+
+| It shows | Meaning |
+|---|---|
+| Up to date | Everything is on Drive |
+| Uploading | Changes are on their way |
+| Paused | Changes wait until you choose **Resume** |
+| Offline | Drive cannot be reached. Changes wait |
+| Attention | A change keeps failing, or the folder is not available. Click it for the reason |
+| Sign in | Nobody is signed in, or Proton ended the session |
+
+A click opens the folder. A right-click opens the menu, with pause, sign-out, the log and **Quit**.
 
 ## 3. Open your files
 

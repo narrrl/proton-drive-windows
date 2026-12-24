@@ -11,7 +11,8 @@
 
 ## The log
 
-The host logs to `%LOCALAPPDATA%\narl\proton-drive-linux\data\host.log`. At a start, a log over
+The host logs to `%LOCALAPPDATA%\narl\proton-drive-linux\data\host.log`. **Open the log** in the
+icon's menu shows it. At a start, a log over
 16 MiB is set aside as `host.log.old`. Open the log with:
 
 ```powershell
@@ -34,9 +35,12 @@ it; start the background host again with **Proton Drive** from the Start menu.
 
 1. Run `pdfs-host status`. If it says `pdfs-host is not running`, start **Proton Drive** from
    the Start menu, and run `status` again.
-2. If the host does not stay running, the end of the log says why. The common causes:
+2. The icon in the notification area and the end of the log say why it is not served. The host
+   tries again every minute. The common causes:
    - `resume the session (run `pdfs-host login` first)`: nobody has signed in, or the session
-     was removed. Run **Proton Drive sign-in**.
+     was removed. Choose **Sign in** in the icon's menu.
+   - `the Proton Drive folder on this device belongs to another account`: sign in to that account
+     again, or choose **Use this account here**, which is [`pdfs-host reset`](CLI.md#reset).
    - `register the sync root …`: the folder is not on an NTFS volume, or another program
      registered it as its own sync root.
    - `read the My files folder`: Drive could not be reached at the start. The host needs Drive
@@ -88,7 +92,8 @@ with a change not uploaded yet, is not replaced; it is updated after it is close
   before trying again. If it keeps happening, sign in on the web, and mention code 2028 to Proton
   support.
 - **A CAPTCHA link that does not work**: open the full link in a browser where you are not
-  signed in to Proton, solve it, then press Enter in the console.
+  signed in to Proton, solve it, then choose **OK** in the window, or press Enter in
+  the console.
 - **Wrong 2FA code**: check the clock of the device that makes the codes.
 
 ## Reporting a bug

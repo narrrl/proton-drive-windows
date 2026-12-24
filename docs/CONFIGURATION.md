@@ -36,7 +36,6 @@ ignored on Windows. Stop and start the host after a change.
 |---|---|---|
 | `cache_budget` | `5368709120` (5 GiB) | Soft limit of the block cache, in bytes. `0` means no limit. Downloaded files in the folder do not count toward it |
 | `small_uploads` | `true` | Upload a small file in one request instead of in blocks |
-| `server_url` | none | The [Axion](https://github.com/narrrl/axion) server to use instead of Proton. Written by `pdfs-host login --server` |
 
 For example:
 

@@ -52,5 +52,11 @@ dot or space, and two names that differ only in case. Those are shown with a rev
 the one rclone uses: `a?.txt` is `a？.txt`, `CON.txt` is `‛CON.txt`. Renaming in the folder writes
 the real name back to Drive.
 
+**Can I sign in with another account later?**
+Yes. The folder stays with the account that first used it, so its files never mix with another
+account's. After signing in with another one, choose **Use this account here** in the icon's menu: the
+earlier folder is renamed and kept, and a new one is made.
+
 **Does it work with a self-hosted server?**
-With [Axion](https://github.com/narrrl/axion): `pdfs-host login --server <url>`.
+Not this program: it signs in to Proton only. An installer for
+[Axion](https://github.com/narrrl/axion) is planned.

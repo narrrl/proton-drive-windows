@@ -37,6 +37,17 @@ pub fn status(dirs: &AppDirs) -> Result<()> {
     Ok(())
 }
 
+pub fn pause(dirs: &AppDirs, paused: bool) -> Result<()> {
+    let request = Request::SetSyncPaused {
+        paused,
+        until: None,
+    };
+    if let Response::Ok { message } = ask(dirs, &request)? {
+        println!("{message}");
+    }
+    Ok(())
+}
+
 /// What `status` prints, or `None` for an answer that is no status.
 fn status_text(status: &Response) -> Option<String> {
     let Response::Status {
@@ -51,6 +62,7 @@ fn status_text(status: &Response) -> Option<String> {
         failing_ops,
         failing_error,
         session_expired,
+        paused,
         ..
     } = status
     else {
@@ -73,6 +85,9 @@ fn status_text(status: &Response) -> Option<String> {
         format!("Pinned:   {pinned}"),
         format!("Waiting:  {pending_uploads} uploads, {pending_changes} other changes"),
     ];
+    if *paused {
+        lines.push("Paused:   changes wait until `pdfs-host resume`".into());
+    }
     if *failing_ops > 0 {
         let why = failing_error.as_deref().unwrap_or("see the log");
         lines.push(format!("Failing:  {failing_ops}, tried again later: {why}"));

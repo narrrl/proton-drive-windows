@@ -6,10 +6,12 @@
 //! - `pdfs-host logout` forgets it.
 //! - `pdfs-host` (or `pdfs-host run`) serves the sync root until Ctrl+C,
 //!   `pdfs-host stop`, or the end of the user's session. One runs per user;
-//!   a second one exits. `pdfs-hostw` does the same with no console window;
-//!   it is what starts at sign-in.
+//!   a second one exits. `pdfs-hostw` does the same with an icon in the
+//!   notification area and no console; it is what starts at sign-in.
+//! - `pdfs-host pause` holds changes back until `pdfs-host resume`.
 //! - `pdfs-host stop` ends the running host; `pdfs-host unregister` also
 //!   turns the sync root back into a plain folder, for the uninstaller.
+//! - `pdfs-host reset` sets the folder of an earlier account aside.
 //!
 //! The log goes to stderr and to `host.log` in the state folder, under
 //! `%LOCALAPPDATA%`.
@@ -22,9 +24,14 @@ mod control;
 mod link;
 mod log;
 #[cfg(windows)]
+mod pause;
+#[cfg(windows)]
 mod run;
 #[cfg(windows)]
+mod service;
+#[cfg(windows)]
 mod single;
+mod ui;
 
 use std::path::PathBuf;
 
@@ -38,7 +45,10 @@ usage: pdfs-host [run] [--root <folder>]
        pdfs-host pin <path>
        pdfs-host unpin <path>
        pdfs-host pins
+       pdfs-host pause
+       pdfs-host resume
        pdfs-host stop
+       pdfs-host reset
        pdfs-host unregister";
 
 enum Command {
@@ -58,7 +68,10 @@ enum Command {
         path: String,
     },
     Pins,
+    Pause,
+    Resume,
     Stop,
+    Reset,
     Unregister,
 }
 
@@ -82,7 +95,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
                         | "pin"
                         | "unpin"
                         | "pins"
+                        | "pause"
+                        | "resume"
                         | "stop"
+                        | "reset"
                         | "unregister"
                 ) =>
             {
@@ -103,7 +119,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
         _ if root.is_some() || server.is_some() => bail!("{USAGE}"),
         "status" if positional.is_empty() => Command::Status,
         "pins" if positional.is_empty() => Command::Pins,
+        "pause" if positional.is_empty() => Command::Pause,
+        "resume" if positional.is_empty() => Command::Resume,
         "stop" if positional.is_empty() => Command::Stop,
+        "reset" if positional.is_empty() => Command::Reset,
         "unregister" if positional.is_empty() => Command::Unregister,
         "pin" if positional.len() == 1 => Command::Pin {
             path: positional.remove(0),
@@ -132,9 +151,15 @@ pub fn main() -> Result<()> {
         Command::Pins => cli::pins(&dirs),
         Command::Pin { path } => cli::pin(&dirs, path, true),
         Command::Unpin { path } => cli::pin(&dirs, path, false),
+        Command::Pause => cli::pause(&dirs, true),
+        Command::Resume => cli::pause(&dirs, false),
         Command::Stop => {
             log::to_stderr();
             stop()
+        }
+        Command::Reset => {
+            log::to_stderr();
+            reset(&dirs)
         }
         Command::Unregister => {
             log::to_stderr();
@@ -163,7 +188,10 @@ fn start_host() {
     if let Err(error) = single::stop() {
         eprintln!("warning: the running host did not stop: {error:#}");
     }
-    match std::process::Command::new(&windowless).spawn() {
+    match std::process::Command::new(&windowless)
+        .arg("--background")
+        .spawn()
+    {
         Ok(_) => println!("The Proton Drive folder is being served."),
         Err(error) => eprintln!("warning: {} did not start: {error}", windowless.display()),
     }
@@ -172,16 +200,35 @@ fn start_host() {
 #[cfg(not(windows))]
 fn start_host() {}
 
-/// The windowless binary: serve the sync root at its usual place, logging
-/// to the file only.
+/// The windowless binary: serve the sync root at its usual place, with an icon
+/// in the notification area, logging to the file only. `--background` is how
+/// Windows starts it at sign-in: it opens no window by itself.
 pub fn main_windowless() -> Result<()> {
     let dirs = pdfs_core::config::AppDirs::new()?;
     log::to_file(&dirs.state_dir())?;
-    let served = serve(&dirs, None);
-    if let Err(error) = &served {
+    let background = std::env::args().any(|arg| arg == "--background");
+    let ended = windowless(dirs, background);
+    if let Err(error) = &ended {
         tracing::error!("{error:#}");
     }
-    served
+    ended
+}
+
+#[cfg(windows)]
+fn windowless(dirs: pdfs_core::config::AppDirs, background: bool) -> Result<()> {
+    let Some(_instance) = single::claim()? else {
+        tracing::info!("pdfs-host already runs for this user");
+        if !background {
+            ui::tray::show_running();
+        }
+        return Ok(());
+    };
+    ui::tray::run(dirs, background)
+}
+
+#[cfg(not(windows))]
+fn windowless(_dirs: pdfs_core::config::AppDirs, _background: bool) -> Result<()> {
+    bail!("pdfs-host serves a Cloud Files sync root, which only Windows has")
 }
 
 #[cfg(windows)]
@@ -200,6 +247,22 @@ fn unregister(dirs: &pdfs_core::config::AppDirs) -> Result<()> {
     run::unregister(dirs)
 }
 
+#[cfg(windows)]
+fn reset(dirs: &pdfs_core::config::AppDirs) -> Result<()> {
+    single::stop()?;
+    let aside = run::reset(dirs)?;
+    if aside.exists() {
+        println!("The earlier folder is kept as {}.", aside.display());
+    }
+    println!("The next start makes a new folder.");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reset(_dirs: &pdfs_core::config::AppDirs) -> Result<()> {
+    bail!("pdfs-host runs only on Windows")
+}
+
 #[cfg(not(windows))]
 fn stop() -> Result<()> {
     bail!("pdfs-host runs only on Windows")
@@ -216,7 +279,10 @@ fn serve(dirs: &pdfs_core::config::AppDirs, root: Option<PathBuf>) -> Result<()>
         tracing::info!("pdfs-host already runs for this user");
         return Ok(());
     };
-    run::run(dirs, root)
+    let (ends, ended) = std::sync::mpsc::channel();
+    run::stop_when_asked(ends)?;
+    run::run(dirs, root, &ended, |_| {})?;
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -275,6 +341,9 @@ mod tests {
         assert!(matches!(parse(args("status")), Ok(Command::Status)));
         assert!(matches!(parse(args("stop")), Ok(Command::Stop)));
         assert!(matches!(parse(args("unregister")), Ok(Command::Unregister)));
+        assert!(matches!(parse(args("pause")), Ok(Command::Pause)));
+        assert!(matches!(parse(args("resume")), Ok(Command::Resume)));
+        assert!(matches!(parse(args("reset")), Ok(Command::Reset)));
         assert!(parse(args("stop now")).is_err());
     }
 }

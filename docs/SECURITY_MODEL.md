@@ -56,8 +56,7 @@ can start at sign-in without asking.
 
 ## Network connections
 
-The client connects only to **Proton**, for the Drive and account API, or to your Axion server
-when you signed in to one. The CAPTCHA page, when Proton asks for one, is opened in your own
+The client connects only to **Proton**, for the Drive and account API. The CAPTCHA page, when Proton asks for one, is opened in your own
 browser. The host also asks Drive for one folder every minute, to tell whether Drive can be
 reached.
 

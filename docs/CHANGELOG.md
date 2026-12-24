@@ -35,8 +35,24 @@ those changes.
 - **Status tells the whole state:** changes that keep failing and why, changes Drive did not take, and
   a session that Proton ended ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
 
+- **An icon in the notification area.** It shows whether everything is uploaded, waiting, paused,
+  offline or failing. Its menu opens the folder and the log, pauses, lists the changes that keep
+  failing, and signs in and out ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
+- **A sign-in window,** with 2FA, mailbox password and CAPTCHA. It opens at the end of the install, and
+  replaces the console and its Start menu entry ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
+- **`pdfs-host pause` and `resume`** ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
+- **`pdfs-host reset`** sets the folder of an earlier account aside ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
+
+### Changed
+
+- **The host stays when it cannot serve the folder,** says why, and tries again each minute. It used to
+  end, with the reason only in the log ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
+
 ### Fixed
 
+- **Signing in with another account no longer mixes two accounts.** The files of the first one could be
+  taken for changes and uploaded to the second. The host now refuses until the earlier folder is set
+  aside ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
 - **Renaming a file no longer transfers it again.** Every renamed file was uploaded once more as a new
   revision, and an online-only file was downloaded whole for that ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
 - **Saving a file no longer leaves a conflict copy.** Many programs save by writing the file anew. The

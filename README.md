@@ -40,7 +40,9 @@ written in Rust, and built on the Windows Cloud Files API, the API OneDrive uses
   until Drive can be reached again.
 - **Names Windows cannot hold** (`a?.txt`, `CON.txt`, a trailing dot, two names that differ
   only in case) are shown with a reversible escape, the one rclone uses.
-- **Sign-in** with two-factor authentication, a mailbox password and CAPTCHA. The session is
+- **An icon in the notification area** shows whether everything is uploaded, and pauses the sync,
+  shows changes that keep failing, signs in and out, and opens the folder or the log.
+- **Sign-in** in a window or a terminal, with two-factor authentication, a mailbox password and CAPTCHA. The session is
   kept in Windows Credential Manager.
 - **No administrator rights.** A per-user installer, and a background process that starts when
   you sign in to Windows.
@@ -56,7 +58,7 @@ There is no release yet. The installer from the latest CI run on `main` works fo
    and download the `pdfs-host-msi` artifact (you need to be signed in to GitHub).
 2. Unzip it and run `pdfs-host.msi`. It is not signed yet, so SmartScreen warns first: choose
    **More info → Run anyway**.
-3. Open **Proton Drive sign-in** from the Start menu and sign in.
+3. Sign in, in the window that opens.
 
 Your files appear in `%USERPROFILE%\Proton Drive`, and the folder comes back at every sign-in
 to Windows. [Installation](docs/INSTALL.md) also covers building from source, updating and
@@ -70,6 +72,7 @@ pdfs-host status              # account, folder, link, cache and queue
 cd "$env:USERPROFILE\Proton Drive"
 pdfs-host pin Documents       # keep a folder on this device
 pdfs-host unpin big.iso       # free a file's space again
+pdfs-host pause               # hold changes back until `pdfs-host resume`
 pdfs-host stop                # stop serving the folder
 ```
 
@@ -112,7 +115,7 @@ repository holds only what Windows needs:
 | Crate | What it does |
 |---|---|
 | `pdfs-cfapi` | The Cloud Files adapter: registers the sync root, answers the callbacks, watches the folder for edits, applies Drive's changes and pin states |
-| `pdfs-host` | The per-user process: sign-in, the control pipe, the commands, start at sign-in |
+| `pdfs-host` | The per-user process: the notification area icon, sign-in, the control pipe, the commands |
 
 The [architecture](docs/ARCHITECTURE.md) has the details.
 

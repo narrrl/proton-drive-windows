@@ -54,6 +54,9 @@ repository's [`docs/WINDOWS.md`](https://github.com/narrrl/proton-drive-linux/bl
 | | `follow` | Applies `remote`'s changes to the root | Windows |
 | | `pinning` | Reads and sets pin states, hydrates and dehydrates | Windows |
 | `pdfs-host` | `run` | Starts and stops everything ([§10](#10-the-host-process)) | Windows |
+| | `service` | Runs `run` on a thread behind the icon, and ends and starts it as the user signs in and out | Windows |
+| | `ui` | The notification area icon, its menu, and the sign-in window. `look`, `ico` and `template` hold what they show | Windows; `look`, `ico` and `template` everywhere |
+| | `pause` | The pause the user asked for, kept in the store | Windows |
 | | `control`, `cli` | The control pipe and the commands that use it | Windows; `cli` everywhere |
 | | `account` | `login` and `logout` | every platform |
 | | `link` | Whether Drive can be reached | Windows |
@@ -215,7 +218,7 @@ before the first comparison is through.
 
 ## 10. The host process
 
-`pdfs-host run` (and `pdfs-hostw.exe`, with no console) starts, in this order:
+`pdfs-host run`, and the `service` thread of `pdfs-hostw.exe`, start in this order:
 
 1. The stop signal: a named event `Local\io.narl.<app dir>.host.stop`, made first, so a `stop`
    sent during the start is not lost. The single-instance mutex
@@ -245,13 +248,26 @@ Its threads:
 | tokio runtime | Runs the Drive calls; the threads above block on it |
 
 It stops on Ctrl+C or the stop event: the pipe, the follower and the connection go first, the
-drain gets 20 seconds for what is queued, and the session's refreshed tokens are saved.
+drain gets 20 seconds for what is queued, and the session's refreshed tokens are saved. When Windows
+ends the session it gets one second, and while paused or offline none: the queue is on disk.
+
+`run::run` returns why it ended (`End`), and `service` goes on from there: a sign-in starts it again
+on the new session, a sign-out waits for the next sign-in, and a start that failed is tried again
+after a minute. The icon reads the same `Status` answer the control pipe gives.
+
+The store keeps the uid of My files. When Drive gives another one, a different account has signed in,
+and the start is refused (`OtherAccount`): the earlier folder would otherwise be read as changes to
+the new account's Drive. `run::reset` sets the folder and the store aside.
+
+The windows are plain Win32, from templates built in memory, so they need no graphics driver and work
+with a screen reader. `build.rs` compiles the icon, the version and the manifest (current controls,
+per-monitor scaling) into both programs.
 
 ## 11. The control pipe
 
 `pdfs-core`'s control protocol, one JSON line each way, over the named pipe
 `\\.\pipe\io.narl.<app dir>.<USERNAME>` in place of the Unix socket. `control::send` reaches it
-on Windows. The host serves `Status`, `Pin`, `Unpin` and `ListPins`, and answers every other
+on Windows. The host serves `Status`, `Pin`, `Unpin` and `ListPins` and `SetSyncPaused`, and answers every other
 request with an error. See the [security model](SECURITY_MODEL.md#who-can-use-the-client) for who
 can connect.
 

@@ -21,8 +21,8 @@ use pdfs_cfapi::pinning::Pins;
 use pdfs_cfapi::watch::Problems;
 use pdfs_cfapi::{Provider, StandaloneHost};
 use pdfs_core::control::{Request, Response};
-use pdfs_vfs::drain::DrainHost as _;
-use pdfs_vfs::standalone::DriveHost;
+use pdfs_core::timestamp::now_secs;
+use pdfs_store::db::FAILING_ATTEMPTS;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -34,16 +34,52 @@ use windows::Win32::System::Pipes::{
 };
 use windows::core::PCWSTR;
 
+use crate::link::Hosts;
+
 /// What a request reaches.
 pub struct Served {
     pub username: String,
     pub root: PathBuf,
     pub provider: Arc<Provider<StandaloneHost>>,
-    pub host: DriveHost,
+    pub hosts: Hosts,
     pub pins: Pins,
     /// Changes here that did not even reach the queue.
     pub problems: Problems,
     pub signed_out: Arc<AtomicBool>,
+}
+
+impl Served {
+    /// Hold changes back until `until` (`None`: until resumed), or let them go.
+    pub fn set_paused(&self, paused: bool, until: Option<i64>) -> Result<(), String> {
+        let db = &self.provider.parts().db;
+        self.hosts.pause.set(db, paused, until, now_secs())?;
+        self.hosts.settle();
+        tracing::info!(paused, until, "the user set the pause");
+        Ok(())
+    }
+
+    /// Every change that keeps failing, with why, as the user knows it.
+    pub fn failing(&self) -> Vec<String> {
+        let db = &self.provider.parts().db;
+        let queued = db.pending_ops().unwrap_or_default();
+        let queued = queued
+            .into_iter()
+            .filter(|op| op.attempts >= FAILING_ATTEMPTS)
+            .map(|op| {
+                let name = op.name.or_else(|| {
+                    let node = db.node_by_uid(&op.uid).ok().flatten()?;
+                    Some(node.name)
+                });
+                let why = op.last_error.unwrap_or_else(|| "no reason given".into());
+                format!("{}: {why}", name.unwrap_or(op.kind))
+            });
+        let unqueued = self
+            .problems
+            .list()
+            .into_iter()
+            .map(|(path, why)| format!("{}: {why}", below(self, &path)));
+        queued.chain(unqueued).collect()
+    }
 }
 
 /// The pipe's listener; stopped on drop.
@@ -84,13 +120,12 @@ fn create(pipe: &Path, first: bool) -> windows::core::Result<HANDLE> {
 }
 
 impl Control {
-    pub fn start(pipe: PathBuf, served: Served) -> Result<Control> {
+    pub fn start(pipe: PathBuf, served: Arc<Served>) -> Result<Control> {
         // A handle is no `Send`; the listener takes it as a number.
         let first = create(&pipe, true)
             .with_context(|| format!("listen on {}", pipe.display()))?
             .0 as usize;
         let stop = Arc::new(AtomicBool::new(false));
-        let served = Arc::new(served);
         let thread = {
             let (stop, pipe) = (stop.clone(), pipe.clone());
             std::thread::Builder::new()
@@ -210,7 +245,7 @@ pub fn answer(served: &Served, request: Request) -> Response {
                 used: parts.cache.usage(),
                 budget: parts.cache.budget(),
                 pins,
-                online: served.host.is_online(),
+                online: served.hosts.is_online(),
                 pending_uploads: queued.uploads.max(0) as u64,
                 pending_changes: queued.changes.max(0) as u64,
                 parked_uploads: queued.parked.max(0) as u64,
@@ -218,8 +253,8 @@ pub fn answer(served: &Served, request: Request) -> Response {
                 failing_error: queued.last_error.or(problem),
                 staged_bytes: 0,
                 staged_oldest_secs: 0,
-                paused: false,
-                paused_until: None,
+                paused: served.hosts.pause.holds(now_secs()),
+                paused_until: served.hosts.pause.until(),
                 session_expired: served.signed_out.load(Ordering::Acquire),
                 tokens_unsaved: pdfs_core::auth::tokens_unsaved(),
                 // The host does not start without its root.
@@ -231,6 +266,15 @@ pub fn answer(served: &Served, request: Request) -> Response {
         Request::Unpin { path } => pin(served, &path, PinState::Unpinned),
         Request::ListPins => Response::Pins {
             pins: parts.cache.list_pins(),
+        },
+        Request::SetSyncPaused { paused, until } => match served.set_paused(paused, until) {
+            Ok(()) if paused => Response::Ok {
+                message: "Paused: changes wait until you resume.".into(),
+            },
+            Ok(()) => Response::Ok {
+                message: "Resumed.".into(),
+            },
+            Err(message) => error(message),
         },
         other => error(format!(
             "the Windows host does not serve {} yet",
@@ -289,6 +333,9 @@ mod tests {
     use pdfs_cfapi::test_support::{Fixture, TempDir};
     use pdfs_cfapi::{Local, syncroot};
     use pdfs_core::control::send;
+    use pdfs_vfs::drain::DrainHost as _;
+
+    use crate::pause::Pause;
 
     use super::*;
 
@@ -327,17 +374,19 @@ mod tests {
         let local = Arc::new(Local::new(f.provider.parts().clone(), host.clone()));
         let connection = syncroot::connect(&root, f.provider.clone(), local).expect("connect");
         let pipe = PathBuf::from(format!(r"\\.\pipe\pdfs-host-test-{}", std::process::id()));
+        let pause = Pause::load(&f.provider.parts().db);
+        let hosts = Hosts::new(host, StandaloneHost::default(), pause);
         let control = Control::start(
             pipe.clone(),
-            Served {
+            Arc::new(Served {
                 username: "tester".into(),
                 root: root.clone(),
                 provider: f.provider.clone(),
-                host,
+                hosts: hosts.clone(),
                 pins: Pins::new(&root, populate(f.provider.clone())),
                 problems: connection.problems(),
                 signed_out: Arc::new(AtomicBool::new(false)),
-            },
+            }),
         )
         .expect("listen");
         // Listed from another process: Windows sends the process that
@@ -362,6 +411,30 @@ mod tests {
         assert_eq!(username, "tester");
         assert_eq!(mountpoint, root.display().to_string());
         assert!(online);
+
+        // Paused, the queue is held while files still open.
+        let pause = |paused| Request::SetSyncPaused {
+            paused,
+            until: None,
+        };
+        let answer = send(&pipe, &pause(true));
+        assert!(matches!(answer, Ok(Response::Ok { .. })), "{answer:?}");
+        assert!(!hosts.changes.is_online() && hosts.held().load(Ordering::Acquire));
+        let status = send(&pipe, &Request::Status);
+        assert!(
+            matches!(
+                status,
+                Ok(Response::Status {
+                    paused: true,
+                    online: true,
+                    ..
+                })
+            ),
+            "{status:?}"
+        );
+        let answer = send(&pipe, &pause(false));
+        assert!(matches!(answer, Ok(Response::Ok { .. })), "{answer:?}");
+        assert!(hosts.changes.is_online() && !hosts.held().load(Ordering::Acquire));
 
         let answer = send(
             &pipe,
