@@ -108,7 +108,7 @@ four `rev`s to a commit that has it.
 ```powershell
 dotnet tool install --global wix --version 6.0.2
 .\packaging\build-msi.ps1
-msiexec /i target\pdfs-host.msi /l*v install.log
+msiexec /i target\pdfs-host-x64.msi /l*v install.log
 ```
 
 `packaging/wix/pdfs-host.wxs` holds the package. Keep the `UpgradeCode` as it is: it ties every

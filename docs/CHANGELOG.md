@@ -52,6 +52,7 @@ those changes.
 - **A notice about new versions,** for those who turn it on in the settings. The app then asks GitHub
   once a day, tells you once, and keeps an entry in the menu that opens the release page
   ([#20](https://github.com/narrrl/proton-drive-windows/pull/20)).
+- **Builds for ARM64 PCs,** tested on one like the x64 builds ([#21](https://github.com/narrrl/proton-drive-windows/pull/21)).
 - **`pdfs-host --version`** ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
 
 ### Changed

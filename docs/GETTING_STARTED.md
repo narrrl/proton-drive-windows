@@ -8,7 +8,7 @@ This page takes you from installing to a folder you keep on the device. It assum
 
 ## 1. Install
 
-Install `pdfs-host.msi` as described in [Installation](INSTALL.md#the-installer). It needs no
+Run the installer as described in [Installation](INSTALL.md#the-installer). It needs no
 administrator rights. At the end, the sign-in window opens.
 
 ## 2. Sign in

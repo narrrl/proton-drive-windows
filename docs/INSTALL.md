@@ -11,7 +11,7 @@
 
 ## Requirements
 
-- Windows 10 version 1809 or newer, or Windows 11, on x64.
+- Windows 10 version 1809 or newer, or Windows 11, on x64 or ARM64.
 - An NTFS volume for the folder. Cloud Files does not work on FAT32, exFAT or network drives.
 - A Proton account.
 
@@ -22,8 +22,9 @@ There is no release yet. Every CI run on `main` builds the installer and keeps i
 1. Open the
    [CI runs on `main`](https://github.com/narrrl/proton-drive-windows/actions/workflows/ci.yml?query=branch%3Amain)
    and pick the latest green one. GitHub only offers artifacts to signed-in users.
-2. Under **Artifacts**, download `pdfs-host-msi` and unzip it.
-3. Run `pdfs-host.msi`. It is not signed yet, so SmartScreen says "Windows protected your PC":
+2. Under **Artifacts**, download `pdfs-host-msi-x64` and unzip it, or `pdfs-host-msi-arm64` for a PC with an ARM
+   processor. **Settings → System → About** says which one it has.
+3. Run the installer in it. It is not signed yet, so SmartScreen says "Windows protected your PC":
    choose **More info → Run anyway**.
 4. Sign in, in the window that opens at the end
    ([Getting started](GETTING_STARTED.md#2-sign-in)).
@@ -31,12 +32,12 @@ There is no release yet. Every CI run on `main` builds the installer and keeps i
 For a silent install, which also does not start the host at the end:
 
 ```powershell
-msiexec /i pdfs-host.msi /qn PDFS_NO_START=1
+msiexec /i pdfs-host-x64.msi /qn PDFS_NO_START=1
 ```
 
 ## The portable zip
 
-`pdfs-host-portable.zip` holds the same two programs, for running without installing. Unzip it to a
+`pdfs-host-portable-x64.zip` and `pdfs-host-portable-arm64.zip` hold the same two programs, for running without installing. Unzip it to a
 folder that stays, and start `pdfs-hostw.exe`. It sets up no start at sign-in, no Start menu entry and
 no uninstaller. Before you delete it, run `pdfs-host unregister`.
 
@@ -60,7 +61,7 @@ uninstaller takes it out again.
 
 ## Updating
 
-Install the newer `pdfs-host.msi` over the old one. It stops the running host, replaces the
+Run the newer installer over the old one. It stops the running host, replaces the
 files, and starts the host again. The session, the folder and what is queued stay as they are.
 
 ## Uninstalling
@@ -68,7 +69,7 @@ files, and starts the host again. The session, the folder and what is queued sta
 Uninstall **Proton Drive (pdfs)** in **Settings → Apps → Installed apps**, or:
 
 ```powershell
-msiexec /x pdfs-host.msi /qn
+msiexec /x pdfs-host-x64.msi /qn
 ```
 
 The uninstall stops the host and turns `Proton Drive` back into a plain folder
@@ -116,4 +117,5 @@ dotnet tool install --global wix --version 6.0.2
 .\packaging\build-msi.ps1
 ```
 
-The script builds the release binaries and writes `target\pdfs-host.msi`.
+The script builds the release binaries and writes `target\pdfs-host-x64.msi`. On an ARM64 PC, run it
+with `-Arch arm64`.

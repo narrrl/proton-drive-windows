@@ -1,8 +1,12 @@
-# Build target\pdfs-host.msi and target\pdfs-host-portable.zip from a release
-# build. Needs the WiX tool:
+# Build target\pdfs-host-<arch>.msi and target\pdfs-host-portable-<arch>.zip from
+# a release build for the PC this runs on. Needs the WiX tool:
 #   dotnet tool install --global wix --version 6.0.2
+param([ValidateSet('x64', 'arm64')][string]$Arch = 'x64')
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
+
+$triple = @{ x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }[$Arch]
+if (-not (rustc -vV | Select-String -SimpleMatch "host: $triple")) { throw "the Rust toolchain is not for $Arch" }
 
 # With the C runtime linked in, the programs also start on a PC that never got
 # the Visual C++ redistributable.
@@ -20,12 +24,12 @@ foreach ($exe in 'pdfs-host.exe', 'pdfs-hostw.exe') {
 }
 
 wix build packaging\wix\pdfs-host.wxs `
-    -arch x64 `
+    -arch $Arch `
     -d "Version=$version" `
     -d "BinDir=$target\release" `
     -d "IconFile=crates\pdfs-host\icons\app.ico" `
-    -o "$target\pdfs-host.msi"
+    -o "$target\pdfs-host-$Arch.msi"
 if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
-Compress-Archive -Force -DestinationPath "$target\pdfs-host-portable.zip" `
+Compress-Archive -Force -DestinationPath "$target\pdfs-host-portable-$Arch.zip" `
     -Path "$target\release\pdfs-host.exe", "$target\release\pdfs-hostw.exe", LICENSE
-Write-Output "$target\pdfs-host.msi" "$target\pdfs-host-portable.zip"
+Write-Output "$target\pdfs-host-$Arch.msi" "$target\pdfs-host-portable-$Arch.zip"

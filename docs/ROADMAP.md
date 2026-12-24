@@ -45,7 +45,6 @@ In the order that helps most people first:
 | Synced folders | Sync an ordinary folder such as Documents. `pdfs-sync` is not built for Windows today. Its local side needs Windows file identities and a change watcher |
 | More in the settings window | It has the cache and the notice about new versions. Bandwidth limits and the folder's place are missing |
 | The full `pdfs` command line | `pdfs-cli` depends on `pdfs-fuse` and `pdfs-daemon`, which are Linux only |
-| ARM64 build | CI and the installer are x64 only |
 | Photos | Proton Gallery already runs on Windows, so a second photo app here may not be worth it |
 | Acceptance suite on Windows | `pdfs-acceptance` drives a mounted Linux client. Its cases could run against the sync root |
 | Translations | The tray menu, the sign-in window and the settings are English only |
@@ -65,7 +64,7 @@ In the order that helps most people first:
 | Synced folders and computers | Yes | No |
 | Photos | Yes | No |
 | Desktop app | Yes (GTK) | No |
-| Packages | deb, rpm, AppImage, AUR, COPR, Nix | MSI and portable zip, no release yet |
+| Packages | deb, rpm, AppImage, AUR, COPR, Nix | MSI and portable zip for x64 and ARM64, no release yet |
 
 The host answers five requests of the shared control protocol (`Status`, `Pin`, `Unpin`, `ListPins`
 and `SetSyncPaused`), out of well over a hundred. A desktop app or the full command line can only

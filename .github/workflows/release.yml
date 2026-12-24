@@ -54,8 +54,10 @@ jobs:
       - name: Name the files
         run: |
           mkdir dist
-          mv built/pdfs-host.msi "dist/proton-drive-windows-$VERSION-x64.msi"
-          mv built/pdfs-host-portable.zip "dist/proton-drive-windows-$VERSION-x64-portable.zip"
+          for arch in x64 arm64; do
+            mv "built/pdfs-host-$arch.msi" "dist/proton-drive-windows-$VERSION-$arch.msi"
+            mv "built/pdfs-host-portable-$arch.zip" "dist/proton-drive-windows-$VERSION-$arch-portable.zip"
+          done
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           packaging/release-notes.sh "$VERSION" > notes.md
       # Lets anyone check with `gh attestation verify` that a file was built

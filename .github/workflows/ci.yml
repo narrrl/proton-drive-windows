@@ -45,7 +45,13 @@ jobs:
 
   # The sync root itself: register, list and hydrate on a real NTFS volume.
   windows:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
@@ -81,7 +87,13 @@ jobs:
   # The installer: build the MSI, install it for this user, check what it
   # put in place, and check that an uninstall takes all of it away again.
   msi:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025 }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
@@ -99,13 +111,13 @@ jobs:
 
       - name: Build the MSI
         shell: pwsh
-        run: ./packaging/build-msi.ps1
+        run: ./packaging/build-msi.ps1 -Arch ${{ matrix.arch }}
 
       - name: Install, check, uninstall
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $msi = (Resolve-Path target\pdfs-host.msi).Path
+          $msi = (Resolve-Path target\pdfs-host-${{ matrix.arch }}.msi).Path
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Proton Drive (pdfs)'
           $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
           $menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
@@ -163,19 +175,19 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pdfs-host-msi
-          path: target/pdfs-host.msi
+          name: pdfs-host-msi-${{ matrix.arch }}
+          path: target/pdfs-host-${{ matrix.arch }}.msi
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pdfs-host-portable
-          path: target/pdfs-host-portable.zip
+          name: pdfs-host-portable-${{ matrix.arch }}
+          path: target/pdfs-host-portable-${{ matrix.arch }}.zip
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sign-in-window
+          name: sign-in-window-${{ matrix.arch }}
           path: target/sign-in.png
           if-no-files-found: ignore

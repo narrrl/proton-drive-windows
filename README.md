@@ -57,8 +57,9 @@ The Linux client's desktop app, Photos and synced folders are not part of the Wi
 There is no release yet. The installer from the latest CI run on `main` works for trying it:
 
 1. Open the [latest CI run on `main`](https://github.com/narrrl/proton-drive-windows/actions/workflows/ci.yml?query=branch%3Amain),
-   and download the `pdfs-host-msi` artifact (you need to be signed in to GitHub).
-2. Unzip it and run `pdfs-host.msi`. It is not signed yet, so SmartScreen warns first: choose
+   and download the `pdfs-host-msi-x64` artifact, or `pdfs-host-msi-arm64` for a PC with an ARM
+   processor (you need to be signed in to GitHub).
+2. Unzip it and run the installer in it. It is not signed yet, so SmartScreen warns first: choose
    **More info → Run anyway**.
 3. Sign in, in the window that opens.
 
