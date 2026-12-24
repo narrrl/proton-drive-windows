@@ -13,8 +13,7 @@ has a date.
 
 | Item | State | Notes |
 |---|---|---|
-| Move to the shared crates of Linux 4.4.4 | Waiting for its tag | The pinned commit is older than the fixes B119, B352 to B355, B357 and B358 of the Linux client. They cover lost or doubled changes in the upload queue and in renames. Set the four `rev`s in `Cargo.toml` |
-| `proton-drive-rs` after 0.18.0 | Waiting for its release | An edit could replace a revision another device made at the same moment, when a small upload falls back to the block upload |
+| Move to the shared crates of a Linux release | Waiting for its tag | The pinned commit is on the `main` of the Linux client and has every fix up to B368. Its next release is 4.5.0. Set the four `rev`s in `Cargo.toml` to that tag's commit |
 | Test on a real PC with a real account | Not done | See the list below. CI covers everything else against a simulated Drive |
 | Is a rename durable when it returns? | Open | NTFS journals it, but nobody has checked a power loss. `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` is the alternative |
 | Code signing | Needs a certificate | Without one, SmartScreen warns at the first start. The release workflow has no signing step yet |

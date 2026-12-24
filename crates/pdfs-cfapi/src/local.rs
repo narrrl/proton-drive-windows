@@ -177,7 +177,6 @@ where
                 parts.tree.clone(),
                 parts.db.clone(),
                 parts.cache.clone(),
-                parts.writes.clone(),
                 host,
             ),
             parts,
