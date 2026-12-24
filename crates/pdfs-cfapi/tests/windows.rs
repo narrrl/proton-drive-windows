@@ -479,18 +479,43 @@ fn revision_on_drive(f: &Fixture, name: &str) -> Option<String> {
 /// Longer than the watch waits before it settles a path, and its next try.
 const SETTLED: Duration = Duration::from_secs(4);
 
-/// Replace all of `file` with `content` from another process, keeping the
-/// file itself.
-fn overwrite(file: &Path, content: &str) {
-    let status = Command::new("cmd")
-        .raw_arg(format!(
-            "/c <nul set /p=\"{content}\"> \"{}\"",
+/// Run a PowerShell `script` as another process, with `$p` the path `file`.
+fn powershell(file: &Path, script: &str) {
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(
+            "$ErrorActionPreference = 'Stop'; $p = '{}'; {script}",
             file.display()
         ))
         .status()
         .unwrap();
-    // `set /p` reports the empty answer as a failure, but has written.
-    let _ = status;
+    assert!(status.success(), "powershell {script}: {status}");
+}
+
+/// Write `content` over the start of `file`, which stays the same file, as a
+/// database does.
+fn write_in_place(file: &Path, content: &str) {
+    powershell(
+        file,
+        &format!(
+            "$s = [IO.File]::Open($p, 'Open', 'Write'); \
+             $b = [Text.Encoding]::ASCII.GetBytes('{content}'); \
+             $s.Write($b, 0, $b.Length); $s.Close()"
+        ),
+    );
+}
+
+/// Write `file` anew with `content` (`CREATE_ALWAYS`), as most programs save.
+fn overwrite(file: &Path, content: &str) {
+    powershell(file, &format!("[IO.File]::WriteAllText($p, '{content}')"));
+}
+
+/// What Drive has at the top, sorted.
+fn top_of_drive(f: &Fixture) -> Vec<String> {
+    let mut names: Vec<String> = f.drive.tree().into_keys().collect();
+    names.retain(|name| !name.contains('/'));
+    names.sort();
+    names
 }
 
 /// A rename takes a placeholder out of sync as an edit does, but it must not
@@ -516,15 +541,18 @@ fn a_renamed_file_is_not_transferred_again() {
     assert_eq!(revision_on_drive(&f, "online-only.bin"), before);
     assert_eq!(fetch(&to, &out.0), f.big);
 
-    let again = root.path.join("hydrated.bin");
-    assert!(hydrated(&to));
-    cmd(&["move".as_ref(), to.as_os_str(), again.as_os_str()]);
+    let a = root.path.join("a.txt");
+    let again = root.path.join("hydrated.txt");
+    let before = revision_on_drive(&f, "a.txt");
+    assert_eq!(fetch(&a, &out.0), b"alpha");
+    assert!(hydrated(&a));
+    cmd(&["move".as_ref(), a.as_os_str(), again.as_os_str()]);
     eventually("the second rename lands", || {
-        f.drive.lookup("hydrated.bin").is_some()
+        f.drive.lookup("hydrated.txt").is_some()
     });
     std::thread::sleep(SETTLED);
-    assert_eq!(revision_on_drive(&f, "hydrated.bin"), before);
-    assert!(on_drive(&f, "hydrated.bin", &f.big));
+    assert_eq!(revision_on_drive(&f, "hydrated.txt"), before);
+    assert!(hydrated(&again), "and it keeps its bytes");
 }
 
 /// The other side of the test above: an edit that keeps the length, and one
@@ -538,19 +566,58 @@ fn an_edit_that_keeps_the_length_lands_on_drive() {
     let a = root.path.join("a.txt");
     assert_eq!(fetch(&a, &out.0), b"alpha");
 
-    overwrite(&a, "omega");
-    assert_eq!(std::fs::read(&a).unwrap(), b"omega");
+    write_in_place(&a, "omega");
     eventually("the edit lands on Drive", || {
         on_drive(&f, "a.txt", b"omega")
     });
 
     std::thread::sleep(SETTLED);
     let moved = root.path.join("moved.txt");
-    overwrite(&a, "gamma");
+    write_in_place(&a, "gamma");
     cmd(&["move".as_ref(), a.as_os_str(), moved.as_os_str()]);
     eventually("an edit renamed at once lands on Drive", || {
         on_drive(&f, "moved.txt", b"gamma")
     });
+}
+
+/// The ways programs save a file: written anew, or a temporary file moved over
+/// it. Neither leaves a second file on Drive.
+#[test]
+fn a_file_saved_anew_stays_one_file_on_drive() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    let names = ["a.txt", "big.bin", "docs", "what?.txt"];
+    let uid = f.drive.lookup("a.txt");
+    let a = root.path.join("a.txt");
+
+    overwrite(&a, "omega");
+    eventually("the save lands on Drive", || {
+        on_drive(&f, "a.txt", b"omega")
+    });
+    assert_eq!(f.drive.lookup("a.txt"), uid, "as the same file");
+    std::thread::sleep(SETTLED);
+    overwrite(&a, "saved twice");
+    eventually("the next save lands too", || {
+        on_drive(&f, "a.txt", b"saved twice")
+    });
+    std::thread::sleep(SETTLED);
+    assert_eq!(top_of_drive(&f), names);
+
+    let outside = TempDir::new("outside");
+    let temporary = outside.0.join("a.tmp");
+    std::fs::write(&temporary, b"moved over it").unwrap();
+    cmd(&[
+        "move".as_ref(),
+        "/y".as_ref(),
+        temporary.as_os_str(),
+        a.as_os_str(),
+    ]);
+    eventually("a file moved over it lands on Drive", || {
+        on_drive(&f, "a.txt", b"moved over it")
+    });
+    std::thread::sleep(SETTLED);
+    assert_eq!(top_of_drive(&f), names);
 }
 
 /// A folder renamed here and then trashed elsewhere goes: the rename left
