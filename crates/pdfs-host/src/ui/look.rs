@@ -46,6 +46,8 @@ pub enum Action {
     OpenFolder,
     /// List what went to Drive lately.
     Activity,
+    /// Show the trash.
+    Trash,
     ShowFailing,
     Pause,
     Resume,
@@ -61,9 +63,10 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 14] = [
         Action::OpenFolder,
         Action::Activity,
+        Action::Trash,
         Action::ShowFailing,
         Action::Pause,
         Action::Resume,
@@ -81,6 +84,7 @@ impl Action {
         match self {
             Action::OpenFolder => "&Open Proton Drive",
             Action::Activity => "Recent &activity…",
+            Action::Trash => "&View the trash…",
             Action::ShowFailing => "Show &failing changes…",
             Action::Pause => "&Pause",
             Action::Resume => "&Resume",
@@ -155,10 +159,10 @@ impl Look {
             ),
             Standing::Up(up) => {
                 let actions: &[Action] = match (up.failing > 0, up.paused) {
-                    (true, true) => &[OpenFolder, ShowFailing, Activity, Resume, SignOut],
-                    (true, false) => &[OpenFolder, ShowFailing, Activity, Pause, SignOut],
-                    (false, true) => &[OpenFolder, Activity, Resume, SignOut],
-                    (false, false) => &[OpenFolder, Activity, Pause, SignOut],
+                    (true, true) => &[OpenFolder, ShowFailing, Activity, Trash, Resume, SignOut],
+                    (true, false) => &[OpenFolder, ShowFailing, Activity, Trash, Pause, SignOut],
+                    (false, true) => &[OpenFolder, Activity, Trash, Resume, SignOut],
+                    (false, false) => &[OpenFolder, Activity, Trash, Pause, SignOut],
                 };
                 let waiting = match up.waiting {
                     0 => String::new(),
@@ -281,11 +285,13 @@ mod tests {
     fn the_menu_offers_what_applies() {
         let running = up(|_| {});
         assert!(does(&running, Action::Pause) && !does(&running, Action::Resume));
+        assert!(does(&running, Action::Trash));
         assert!(!does(&running, Action::SignIn));
         let paused = up(|s| s.paused = true);
         assert!(does(&paused, Action::Resume) && !does(&paused, Action::Pause));
         let out = Look::of(&Standing::SignedOut, None);
         assert!(does(&out, Action::SignIn) && !does(&out, Action::OpenFolder));
+        assert!(!does(&out, Action::Trash));
         assert_eq!(out.click, Some(Action::SignIn));
         assert!(does(
             &Look::of(&Standing::OtherAccount, None),

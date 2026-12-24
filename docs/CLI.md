@@ -165,7 +165,8 @@ pdfs-host empty-trash
 commands take that uid. `--folder` shows what a trashed folder holds. A restored item shows in the
 folder again within about 15 seconds.
 
-`delete-forever` and `empty-trash` delete for good, at once and without asking.
+`delete-forever` and `empty-trash` delete for good, at once and without asking. **View the trash** in the
+icon's menu does the same in a window, and asks first.
 
 ## versions
 
