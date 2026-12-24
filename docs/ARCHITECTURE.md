@@ -57,11 +57,12 @@ repository's [`docs/WINDOWS.md`](https://github.com/narrrl/proton-drive-linux/bl
 | `pdfs-host` | `run` | Starts and stops everything ([§10](#10-the-host-process)) | Windows |
 | | `service` | Runs `run` on a thread behind the icon, and ends and starts it as the user signs in and out | Windows |
 | | `ui` | The notification area icon, its menu, the sign-in window and the settings. `look`, `ico` and `template` hold what they show | Windows; `look`, `ico` and `template` everywhere |
-| | `settings` | What the settings window changes, and how it reads a size | Windows, and tests everywhere |
+| | `settings` | What the settings window changes, and how sizes and rates are read | every platform |
+| | `activity` | The text of an entry of the activity log | every platform |
 | | `update` | The daily check for a newer release, when the user turned it on | Windows, and tests everywhere |
 | | `pause` | The pause the user asked for, kept in the store | Windows |
 | | `control` | The control pipe | Windows |
-| | `services` | Answers for the trash, versions, sharing and search | Windows, and tests everywhere |
+| | `services` | Answers for the trash, versions, sharing, search and the activity log | Windows, and tests everywhere |
 | | `args`, `cli` | The command line, and the commands that ask the running host | every platform |
 | | `account` | `login` and `logout` | every platform |
 | | `link` | Whether Drive can be reached | Windows |

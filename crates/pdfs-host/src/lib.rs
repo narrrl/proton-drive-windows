@@ -19,6 +19,7 @@
 //! `%LOCALAPPDATA%`.
 
 mod account;
+mod activity;
 mod args;
 mod cli;
 #[cfg(windows)]
@@ -34,7 +35,6 @@ mod run;
 mod service;
 #[cfg(any(windows, test))]
 mod services;
-#[cfg(any(windows, test))]
 mod settings;
 #[cfg(windows)]
 mod single;

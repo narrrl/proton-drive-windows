@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow, bail};
 use pdfs_core::config::AppDirs;
 use pdfs_core::control::{DirEntry, Request, Response, RevisionInfo, ShareEntryKind, send};
+use pdfs_core::timestamp::now_secs;
 
+use crate::activity::line;
 use crate::args::{Command, Invitations, PublicLink, Versions};
+use crate::settings::{Settings, limits_text};
 
 fn ask(dirs: &AppDirs, request: &Request) -> Result<Response> {
     match send(&dirs.control_socket(), request).context("pdfs-host is not running")? {
@@ -160,6 +163,31 @@ pub fn ask_host(dirs: &AppDirs, command: Command) -> Result<()> {
         Command::Unpin { path } => pin(dirs, path, false),
         Command::Pause => pause(dirs, true),
         Command::Resume => pause(dirs, false),
+        Command::Activity { limit } => {
+            match ask(dirs, &Request::ListActivity { limit })? {
+                Response::Activity { items } if items.is_empty() => {
+                    println!("Nothing was sent to Drive lately.");
+                }
+                Response::Activity { items } => {
+                    let now = now_secs();
+                    for item in &items {
+                        println!("{}", line(item, now));
+                    }
+                }
+                other => return Err(unexpected(&other)),
+            }
+            Ok(())
+        }
+        Command::Limit { up, down } => {
+            let now = Settings::of(&dirs.load_config());
+            let upload = up.unwrap_or(now.upload_limit);
+            let download = down.unwrap_or(now.download_limit);
+            if up.is_none() && down.is_none() {
+                println!("Limits: {}", limits_text(upload, download));
+                return Ok(());
+            }
+            done(dirs, &Request::SetBandwidthLimits { upload, download })
+        }
         Command::Search { query, limit } => {
             let request = Request::Search {
                 query,

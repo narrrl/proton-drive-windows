@@ -4,10 +4,11 @@
 //! of keeping Explorer waiting for a timeout.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use pdfs_core::transfers::TransferRegistry;
 use pdfs_drive::is_network_error;
 use pdfs_vfs::listings::ListingsHost;
 use pdfs_vfs::reads::ReadsHost;
@@ -16,16 +17,18 @@ use proton_drive_rs::proton_sdk::error::{ProtonApiError, ProtonError};
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::warn;
 
-/// Clones share one link.
-#[derive(Clone, Debug)]
+/// Clones share one link and one set of limits.
+#[derive(Clone)]
 pub struct StandaloneHost {
     online: Arc<AtomicBool>,
+    transfers: Arc<OnceLock<Arc<TransferRegistry>>>,
 }
 
 impl Default for StandaloneHost {
     fn default() -> Self {
         StandaloneHost {
             online: Arc::new(AtomicBool::new(true)),
+            transfers: Arc::default(),
         }
     }
 }
@@ -34,6 +37,12 @@ impl StandaloneHost {
     /// Say whether Drive can be reached.
     pub fn set_online(&self, online: bool) {
         self.online.store(online, Ordering::Release);
+    }
+
+    /// Count what is read toward the download limit kept in `transfers`. The
+    /// first call counts; the reads start before the queue that keeps it.
+    pub fn count_toward(&self, transfers: Arc<TransferRegistry>) {
+        let _ = self.transfers.set(transfers);
     }
 
     fn reachable(&self) -> bool {
@@ -86,6 +95,10 @@ impl ReadsHost for StandaloneHost {
 
     fn landed_uid(&self, _uid: &NodeUid) -> Option<NodeUid> {
         None
+    }
+
+    fn transfers(&self) -> Option<&TransferRegistry> {
+        self.transfers.get().map(|transfers| &**transfers)
     }
 }
 

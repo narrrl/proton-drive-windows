@@ -1,5 +1,6 @@
 //! The control requests answered by the services this client shares with the
-//! Linux one: the trash, the versions of a file, sharing and search.
+//! Linux one: the trash, the versions of a file, sharing, search and the
+//! activity log.
 //!
 //! Nothing here depends on Windows, so it is tested on any system. Only
 //! [`NodeAt`], which finds the Drive node of a path in the folder, does.
@@ -21,7 +22,7 @@ use proton_drive_rs::proton_sdk::ids::NodeUid;
 /// The Drive node of a path, absolute or below the folder.
 pub type NodeAt = Box<dyn Fn(&str) -> CoreResult<NodeUid> + Send + Sync>;
 
-/// How many rows a search returns at most.
+/// How many rows a search or the activity log returns at most.
 const MAX_HITS: usize = 1000;
 
 pub struct Services {
@@ -110,6 +111,12 @@ impl Services {
             | R::Restore { .. }
             | R::DeleteForever { .. }
             | R::EmptyTrash => self.trash(request),
+            R::ListActivity { limit } => Ok(Response::Activity {
+                items: self
+                    .db
+                    .activity_list(limit.min(MAX_HITS))
+                    .map_err(CoreError::from)?,
+            }),
             R::ListRevisions { path } => self.versions(self.at(&path)?),
             R::ListRevisionsByUid { uid } => self.versions(self.known(&uid)?),
             R::RestoreRevision { path, revision_id } => {
@@ -560,6 +567,31 @@ mod tests {
             (hits[0].name.as_str(), hits[0].path.as_str()),
             ("big.bin", "big.bin")
         );
+    }
+
+    #[test]
+    fn what_was_done_is_in_the_activity_log() {
+        let f = Fixture::new();
+        f.drive.device().write("a.txt", b"second");
+        let services = services(&f);
+        let listed = |limit| match services.answer(Request::ListActivity { limit }) {
+            Response::Activity { items } => items,
+            other => panic!("no activity: {other:?}"),
+        };
+        assert!(listed(10).is_empty());
+        let Response::Revisions { items } = services.answer(Request::ListRevisions {
+            path: "a.txt".into(),
+        }) else {
+            panic!("no versions");
+        };
+        let old = items.iter().find(|item| !item.is_active).unwrap();
+        message(services.answer(Request::RestoreRevision {
+            path: "a.txt".into(),
+            revision_id: old.id.clone(),
+        }));
+        let items = listed(10);
+        assert_eq!((items.len(), items[0].target.as_str()), (1, "a.txt"));
+        assert!(items[0].ok && listed(0).is_empty());
     }
 
     #[test]

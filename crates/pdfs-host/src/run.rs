@@ -14,7 +14,6 @@ use pdfs_cfapi::{Identity, Local, Provider, Remote, StandaloneHost, syncroot};
 use pdfs_core::auth;
 use pdfs_core::config::{AppDirs, app_dir_name};
 use pdfs_core::timestamp::now_secs;
-use pdfs_core::transfers::TransferRegistry;
 use pdfs_drive::DriveApi;
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::Db;
@@ -356,6 +355,11 @@ pub fn run(
         parts.writes.clone(),
         root_uid.clone(),
     );
+    host.transfers().set_limits(
+        config.upload_limit.unwrap_or(0),
+        config.download_limit.unwrap_or(0),
+    );
+    reads.count_toward(host.transfers().clone());
     let drain = host.start_drain(DRAIN_WORKERS);
     let hosts = Hosts::new(host.clone(), reads, pause);
     let link = Link::start(
@@ -373,7 +377,7 @@ pub fn run(
         drive.clone(),
         rt.handle().clone(),
         parts.cache.clone(),
-        TransferRegistry::new(),
+        host.transfers().clone(),
         parts.tree.clone(),
     );
     let services = Services::new(

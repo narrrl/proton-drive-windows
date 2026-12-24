@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
 use pdfs_core::config::AppDirs;
+use pdfs_core::control::{Request, Response};
+use pdfs_core::timestamp::now_secs;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -18,6 +20,8 @@ use windows::core::{PCWSTR, w};
 
 use super::look::{Action, Item, Look, Standing, cut};
 use super::{ico, settings, signin};
+use crate::activity::line;
+use crate::control::answer;
 use crate::run::End;
 use crate::service::Service;
 use crate::update::{self, Updates};
@@ -513,6 +517,27 @@ impl Tray {
                 }
                 message(self.hwnd, &text, MB_OK | MB_ICONINFORMATION);
             }
+            Action::Activity => {
+                let Some(served) = served else { return };
+                const SHOWN: usize = 15;
+                let asked = Request::ListActivity { limit: SHOWN };
+                let text = match answer(&served, asked) {
+                    Response::Activity { items } if items.is_empty() => {
+                        "Nothing was sent to Drive from this PC lately.".into()
+                    }
+                    Response::Activity { items } => {
+                        let now = now_secs();
+                        let lines = items.iter().map(|item| cut(&line(item, now), 200));
+                        format!(
+                            "What was sent to Drive lately:\n\n• {}",
+                            lines.collect::<Vec<_>>().join("\n• ")
+                        )
+                    }
+                    Response::Error { message, .. } => message,
+                    _ => return,
+                };
+                message(self.hwnd, &text, MB_OK | MB_ICONINFORMATION);
+            }
             Action::Pause | Action::Resume => {
                 let Some(served) = served else { return };
                 if let Err(why) = served.set_paused(action == Action::Pause, None) {
@@ -571,6 +596,7 @@ impl Tray {
                 };
                 let served = self.service.borrow().as_ref().and_then(Service::served);
                 if let Some(served) = served {
+                    served.set_limits(saved.upload_limit, saved.download_limit);
                     let cache = served.provider.parts().cache.clone();
                     // A smaller cache is emptied down to its size at once,
                     // which can be thousands of files.
