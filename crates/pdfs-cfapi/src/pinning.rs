@@ -32,6 +32,8 @@ pub(crate) struct State {
     pub identity: Option<Identity>,
     pub pin: Pin,
     pub on_disk: u64,
+    /// Bytes written here since the item was last in sync.
+    pub modified: u64,
 }
 
 /// The state of the open item: `None` for one that is no placeholder.
@@ -72,6 +74,7 @@ pub(crate) fn state(handle: &Owned) -> windows::core::Result<Option<State>> {
         identity: Identity::decode(bytes),
         pin,
         on_disk: info.OnDiskDataSize.max(0) as u64,
+        modified: info.ModifiedDataSize.max(0) as u64,
     }))
 }
 

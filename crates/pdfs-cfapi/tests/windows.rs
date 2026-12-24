@@ -467,22 +467,115 @@ fn a_root_connected_again_after_a_restart_still_takes_changes() {
     assert!(!b.exists());
 }
 
-/// What `dir`, Explorer and every program see of a file the user only
-/// renamed: the same content, still not downloaded, and no new revision.
+/// The revision Drive has for `name` in its root folder.
+fn revision_on_drive(f: &Fixture, name: &str) -> Option<String> {
+    let uid = f.drive.lookup(name)?;
+    let node =
+        f.rt.block_on(pdfs_drive::DriveApi::get_node(&f.client, &uid))
+            .unwrap()?;
+    pdfs_drive::node_revision_id(&node)
+}
+
+/// Longer than the watch waits before it settles a path, and its next try.
+const SETTLED: Duration = Duration::from_secs(4);
+
+/// Replace all of `file` with `content` from another process, keeping the
+/// file itself.
+fn overwrite(file: &Path, content: &str) {
+    let status = Command::new("cmd")
+        .raw_arg(format!(
+            "/c <nul set /p=\"{content}\"> \"{}\"",
+            file.display()
+        ))
+        .status()
+        .unwrap();
+    // `set /p` reports the empty answer as a failure, but has written.
+    let _ = status;
+}
+
+/// A rename takes a placeholder out of sync as an edit does, but it must not
+/// download the file, nor send it again.
 #[test]
-fn a_renamed_online_only_file_keeps_its_content_and_stays_online_only() {
+fn a_renamed_file_is_not_transferred_again() {
     let f = Fixture::new();
     let root = root(&f);
     let out = TempDir::new("out");
     list(&root.path);
+    let before = revision_on_drive(&f, "big.bin");
+    assert!(before.is_some());
+
     let from = root.path.join("big.bin");
-    let to = root.path.join("renamed.bin");
+    let to = root.path.join("online-only.bin");
     assert!(!hydrated(&from));
     cmd(&["move".as_ref(), from.as_os_str(), to.as_os_str()]);
-    eventually("the rename lands", || f.drive.lookup("renamed.bin").is_some());
-    // The watch settles the path once it has been quiet.
-    std::thread::sleep(Duration::from_secs(4));
-    assert!(on_drive(&f, "renamed.bin", &f.big), "Drive keeps the content");
+    eventually("the rename lands", || {
+        f.drive.lookup("online-only.bin").is_some()
+    });
+    std::thread::sleep(SETTLED);
     assert!(!hydrated(&to), "a rename downloads nothing");
+    assert_eq!(revision_on_drive(&f, "online-only.bin"), before);
     assert_eq!(fetch(&to, &out.0), f.big);
+
+    let again = root.path.join("hydrated.bin");
+    assert!(hydrated(&to));
+    cmd(&["move".as_ref(), to.as_os_str(), again.as_os_str()]);
+    eventually("the second rename lands", || {
+        f.drive.lookup("hydrated.bin").is_some()
+    });
+    std::thread::sleep(SETTLED);
+    assert_eq!(revision_on_drive(&f, "hydrated.bin"), before);
+    assert!(on_drive(&f, "hydrated.bin", &f.big));
+}
+
+/// The other side of the test above: an edit that keeps the length, and one
+/// renamed before it was settled, are edits all the same.
+#[test]
+fn an_edit_that_keeps_the_length_lands_on_drive() {
+    let f = Fixture::new();
+    let root = root(&f);
+    let out = TempDir::new("out");
+    list(&root.path);
+    let a = root.path.join("a.txt");
+    assert_eq!(fetch(&a, &out.0), b"alpha");
+
+    overwrite(&a, "omega");
+    assert_eq!(std::fs::read(&a).unwrap(), b"omega");
+    eventually("the edit lands on Drive", || {
+        on_drive(&f, "a.txt", b"omega")
+    });
+
+    std::thread::sleep(SETTLED);
+    let moved = root.path.join("moved.txt");
+    overwrite(&a, "gamma");
+    cmd(&["move".as_ref(), a.as_os_str(), moved.as_os_str()]);
+    eventually("an edit renamed at once lands on Drive", || {
+        on_drive(&f, "moved.txt", b"gamma")
+    });
+}
+
+/// A folder renamed here and then trashed elsewhere goes: the rename left
+/// nothing that counts as a local change.
+#[test]
+fn a_renamed_folder_still_follows_drive() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    list(&root.path.join("docs"));
+    let remote = Remote::open(
+        f.provider.clone(),
+        Arc::new(f.client.clone()),
+        f.rt.handle().clone(),
+    )
+    .expect("follow the fake Drive");
+    let _follow = Follow::start(&root.path, remote, Duration::from_millis(200));
+    let papers = root.path.join("papers");
+    cmd(&[
+        "move".as_ref(),
+        root.path.join("docs").as_os_str(),
+        papers.as_os_str(),
+    ]);
+    eventually("the rename lands", || f.drive.lookup("papers").is_some());
+    std::thread::sleep(SETTLED);
+    f.drive.device().trash("papers");
+    eventually("the folder goes", || !papers.exists());
 }

@@ -9,9 +9,13 @@
 //!
 //! * a placeholder still in sync: nothing to do, which also covers the
 //!   events the provider's own placeholder updates cause;
-//! * a file placeholder out of sync: its content is committed as the next
-//!   revision ([`Local::commit`]) and the placeholder is marked in sync with
-//!   its new size;
+//! * a file placeholder out of sync whose bytes changed: its content is
+//!   committed as the next revision ([`Local::commit`]) and the placeholder is
+//!   marked in sync with its new size;
+//! * a placeholder out of sync whose bytes did not change: a rename does that
+//!   too, and Drive has the new name already. It is marked in sync again;
+//!   committing it would download an online-only file whole, only to upload it
+//!   again;
 //! * not a placeholder: a new folder or file ([`Local::create_folder`],
 //!   [`Local::create_file`]) that becomes a placeholder carrying its
 //!   identity. A folder's own contents are settled with it, since a folder
@@ -48,7 +52,7 @@ use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::{Identity, MAX_LEN};
 use crate::local::{Local, LocalError, Refusal, below_root};
-use crate::pinning::Pins;
+use crate::pinning::{Pins, state};
 use crate::syncroot::{ChangeHost, wide};
 
 /// How long a path has to stay quiet before it is settled.
@@ -127,6 +131,17 @@ pub(crate) fn placeholder_state(
     Ok(Some((in_sync, Identity::decode(bytes))))
 }
 
+/// Whether the open file still holds the bytes of the revision it stands for,
+/// `size` long. Windows counts what is written into a placeholder since it was
+/// last in sync, for one that is not hydrated as well. When it cannot say, the
+/// file counts as changed.
+fn untouched(handle: &Owned, len: u64, size: u64) -> bool {
+    match state(handle) {
+        Ok(Some(state)) => state.modified == 0 && len == size,
+        _ => false,
+    }
+}
+
 /// Settle one changed path.
 fn settle<L: ChangeHost>(local: &Local<L>, pins: &Pins, root: &str, path: &Path) -> Settled {
     let Some(mut names) = below_root(root, &path.to_string_lossy()) else {
@@ -153,14 +168,14 @@ fn settle<L: ChangeHost>(local: &Local<L>, pins: &Pins, root: &str, path: &Path)
             return Settled::Done;
         }
     };
-    let state = match placeholder_state(&handle) {
-        Ok(state) => state,
+    let found = match placeholder_state(&handle) {
+        Ok(found) => found,
         Err(error) => {
             warn!(path = %path.display(), %error, "cannot read a placeholder's state");
             return Settled::Done;
         }
     };
-    match state {
+    match found {
         Some((true, _)) => {
             // A placeholder in sync changes for its pin state, or for an
             // update of ours.
@@ -170,7 +185,16 @@ fn settle<L: ChangeHost>(local: &Local<L>, pins: &Pins, root: &str, path: &Path)
             }
             Settled::Done
         }
-        Some((false, _)) if metadata.is_dir() => Settled::Done,
+        Some((false, Some(_))) if metadata.is_dir() => {
+            debug!(path = %path.display(), "a renamed folder is in sync again");
+            set_in_sync(&handle, path);
+            Settled::Done
+        }
+        Some((false, Some(id))) if untouched(&handle, metadata.len(), id.size) => {
+            debug!(path = %path.display(), uid = %id.uid, "a file with the same bytes is in sync again");
+            set_in_sync(&handle, path);
+            Settled::Done
+        }
         Some((false, None)) => {
             warn!(path = %path.display(), "a placeholder without an identity of ours changed");
             Settled::Done
@@ -233,6 +257,22 @@ fn refused<E: std::fmt::Debug>(error: LocalError<E>, path: &Path) -> Settled {
             warn!(path = %path.display(), ?error, "a change in the sync root was not taken");
             Settled::Done
         }
+    }
+}
+
+/// Mark the open placeholder in sync as it is.
+fn set_in_sync(handle: &Owned, path: &Path) {
+    // SAFETY: the handle is open for the call.
+    let set = unsafe {
+        CfSetInSyncState(
+            handle.0,
+            CF_IN_SYNC_STATE_IN_SYNC,
+            CF_SET_IN_SYNC_FLAG_NONE,
+            None,
+        )
+    };
+    if let Err(error) = set {
+        warn!(path = %path.display(), %error, "cannot mark a renamed item in sync");
     }
 }
 

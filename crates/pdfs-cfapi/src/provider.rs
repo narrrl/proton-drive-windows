@@ -1,7 +1,7 @@
 //! The answers to `FETCH_PLACEHOLDERS` and `FETCH_DATA`, from the shared
 //! services and with no Windows types, so they are tested on every platform.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +40,16 @@ pub struct Population {
     pub items: Vec<Placeholder>,
     /// Drive items no Windows name can hold, left out and reported.
     pub omitted: Vec<Omitted<NodeUid>>,
+}
+
+/// A folder Windows shows, as the tree has it now.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub uid: NodeUid,
+    /// The Windows names from the root down; empty for the root itself.
+    pub path: Vec<String>,
+    /// What the folder shows, by uid.
+    pub items: HashMap<NodeUid, Placeholder>,
 }
 
 /// The store and the tree a sync root's services share: the placeholders
@@ -200,6 +210,45 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
         restored
     }
 
+    /// Every folder Windows has listed, outermost first, with what it shows.
+    pub fn shown(&self) -> Vec<Shown> {
+        let st = self.parts.state();
+        let Some(&root) = st.by_uid.get(&self.root) else {
+            return Vec::new();
+        };
+        let mut shown = Vec::new();
+        let mut folders = VecDeque::from([(root, self.root.clone(), Vec::new())]);
+        while let Some((ino, uid, path)) = folders.pop_front() {
+            let Some(kids) = st.children.get(&ino) else {
+                continue;
+            };
+            let kids: Vec<_> = kids
+                .iter()
+                .filter_map(|kid| Some((*kid, st.entries.get(kid)?)))
+                .filter(|(_, entry)| !entry.unlinked)
+                .collect();
+            let listing = Listing::new(
+                Platform::Windows,
+                kids.iter()
+                    .map(|(_, entry)| (entry.uid.clone(), entry.node.name.clone())),
+            );
+            let mut items = HashMap::new();
+            for (kid, entry) in kids {
+                let Some(name) = listing.local_name(&entry.uid) else {
+                    continue;
+                };
+                if entry.node.is_folder() {
+                    let mut below = path.clone();
+                    below.push(name.to_owned());
+                    folders.push_back((kid, entry.uid.clone(), below));
+                }
+                items.insert(entry.uid.clone(), placeholder(&entry.node, name));
+            }
+            shown.push(Shown { uid, path, items });
+        }
+        shown
+    }
+
     /// Bytes `[offset, offset + len)` of the revision `id` names. Blocks, as
     /// [`Provider::placeholders`] does.
     pub fn data(&self, id: &Identity, offset: u64, len: u64) -> Result<Vec<u8>, ReadError> {
@@ -209,14 +258,26 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
 }
 
 impl Provider<StandaloneHost> {
-    /// A provider with no daemon around it ([`StandaloneHost`]). `rt` runs the
-    /// Drive calls.
+    /// A provider with no daemon around it ([`StandaloneHost`]), online. `rt`
+    /// runs the Drive calls.
     pub fn standalone(
         root: Node,
         drive: Arc<dyn DriveApi>,
         db: Arc<Db>,
         cache: Arc<ContentCache>,
         rt: tokio::runtime::Handle,
+    ) -> Self {
+        Self::standalone_on(root, drive, db, cache, rt, StandaloneHost::default())
+    }
+
+    /// [`Provider::standalone`] over `host`, whose link the caller sets.
+    pub fn standalone_on(
+        root: Node,
+        drive: Arc<dyn DriveApi>,
+        db: Arc<Db>,
+        cache: Arc<ContentCache>,
+        rt: tokio::runtime::Handle,
+        host: StandaloneHost,
     ) -> Self {
         let writes = WriteState::default();
         let parts = Parts {
@@ -228,21 +289,8 @@ impl Provider<StandaloneHost> {
             cache: cache.clone(),
             writes: writes.clone(),
         };
-        let listings = Listings::new(
-            drive.clone(),
-            db,
-            writes.clone(),
-            rt.clone(),
-            StandaloneHost,
-        );
-        let reads = Reads::new(
-            ReadState::default(),
-            drive,
-            cache,
-            writes,
-            rt,
-            StandaloneHost,
-        );
+        let listings = Listings::new(drive.clone(), db, writes.clone(), rt.clone(), host.clone());
+        let reads = Reads::new(ReadState::default(), drive, cache, writes, rt, host);
         Provider::new(root, parts, listings, reads)
     }
 }
