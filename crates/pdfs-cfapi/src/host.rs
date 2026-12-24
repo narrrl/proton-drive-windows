@@ -1,8 +1,11 @@
-//! A host for the services with no daemon around them: always online, no
-//! sleep gate, no admission. Enough for the prototype and its tests; the
-//! Windows daemon (step 8) brings the link state and power events.
+//! A host for the services with no daemon around them: no sleep gate and no
+//! admission. The link is a flag its owner sets ([`StandaloneHost::set_online`]),
+//! so a read or a listing while Drive cannot be reached fails at once instead
+//! of keeping Explorer waiting for a timeout.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pdfs_drive::is_network_error;
@@ -13,8 +16,30 @@ use proton_drive_rs::proton_sdk::error::{ProtonApiError, ProtonError};
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::warn;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StandaloneHost;
+/// Clones share one link.
+#[derive(Clone, Debug)]
+pub struct StandaloneHost {
+    online: Arc<AtomicBool>,
+}
+
+impl Default for StandaloneHost {
+    fn default() -> Self {
+        StandaloneHost {
+            online: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+impl StandaloneHost {
+    /// Say whether Drive can be reached.
+    pub fn set_online(&self, online: bool) {
+        self.online.store(online, Ordering::Release);
+    }
+
+    fn reachable(&self) -> bool {
+        self.online.load(Ordering::Acquire)
+    }
+}
 
 fn lost_link(error: &ProtonError, what: &str) -> bool {
     let lost = is_network_error(error);
@@ -36,11 +61,11 @@ fn no_answer(after: Duration) -> ProtonError {
 
 impl ReadsHost for StandaloneHost {
     fn is_online(&self) -> bool {
-        true
+        self.reachable()
     }
 
     fn wait_online(&self, _budget: Duration) -> bool {
-        true
+        self.reachable()
     }
 
     fn lost_link(&self, error: &ProtonError, what: &str) -> bool {
@@ -68,7 +93,7 @@ impl ListingsHost for StandaloneHost {
     type Admission = ();
 
     fn is_online(&self) -> bool {
-        true
+        self.reachable()
     }
 
     fn lost_link(&self, error: &ProtonError, what: &str) -> bool {

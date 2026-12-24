@@ -32,7 +32,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -54,7 +54,7 @@ use crate::identity::Identity;
 use crate::local::{Local, LocalError, Refusal, below_root};
 use crate::pinning::Pins;
 use crate::provider::{Placeholder, Provider};
-use crate::watch::Watch;
+use crate::watch::{Problems, Tree, Watch};
 
 /// This provider's id. Windows keys a sync root's registration by it.
 pub const PROVIDER_ID: GUID = GUID::from_u128(0x6c1f5a52_9a5e_4c1b_8d7e_2f8e4b1c9a31);
@@ -154,6 +154,8 @@ pub struct Connection<H, L> {
     key: CF_CONNECTION_KEY,
     context: *mut Context<H, L>,
     _table: Box<[CF_CALLBACK_REGISTRATION; 6]>,
+    scanned: Arc<AtomicBool>,
+    problems: Problems,
     /// Stopped before the callbacks are disconnected.
     watch: Option<Watch>,
 }
@@ -163,6 +165,16 @@ impl<H, L> Connection<H, L> {
     pub fn cancels(&self) -> u64 {
         // SAFETY: the context lives until drop.
         unsafe { &*self.context }.cancels.load(Ordering::Relaxed)
+    }
+
+    /// Set once what changed here while the root was not connected is found.
+    pub fn scanned(&self) -> Arc<AtomicBool> {
+        self.scanned.clone()
+    }
+
+    /// The changes here that Drive did not take.
+    pub fn problems(&self) -> Problems {
+        self.problems.clone()
     }
 }
 
@@ -221,7 +233,18 @@ where
         Path::new(&canonical(path)),
         crate::follow::populate(provider.clone()),
     );
-    let watch = Watch::start(path, canonical(path), local.clone(), pins)?;
+    let tree = Tree {
+        root: provider.root().clone(),
+        shown: {
+            let provider = provider.clone();
+            Box::new(move || provider.shown())
+        },
+        list: {
+            let provider = provider.clone();
+            Box::new(move |folder| provider.placeholders(folder).is_ok())
+        },
+    };
+    let watch = Watch::start(path, canonical(path), local.clone(), pins, tree)?;
     let root = canonical(path);
     let path = wide(path);
     let table = Box::new([
@@ -267,12 +290,17 @@ where
         )
     };
     match key {
-        Ok(key) => Ok(Connection {
-            key,
-            context,
-            _table: table,
-            watch: Some(watch),
-        }),
+        Ok(key) => {
+            watch.scan();
+            Ok(Connection {
+                key,
+                context,
+                _table: table,
+                scanned: watch.scanned(),
+                problems: watch.problems(),
+                watch: Some(watch),
+            })
+        }
         Err(error) => {
             // SAFETY: never handed to Windows.
             drop(unsafe { Box::from_raw(context) });

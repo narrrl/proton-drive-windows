@@ -30,6 +30,7 @@ use crate::identity::Identity;
 use crate::pinning::{Pins, Populate};
 use crate::provider::Placeholder;
 use crate::remote::{Change, RefreshAction, Remote, refresh_action};
+use crate::scan::{self, Behind};
 use crate::syncroot::{create_info, fs_metadata, wide};
 use crate::watch::{open, placeholder_state};
 
@@ -44,8 +45,21 @@ impl Follow {
     /// at `root`.
     pub fn start<H: ReadsHost + ListingsHost + Send + Sync + 'static>(
         root: &Path,
+        remote: Remote<H>,
+        every: Duration,
+    ) -> Follow {
+        Self::start_after(root, remote, every, Arc::new(AtomicBool::new(true)))
+    }
+
+    /// [`Follow::start`], but not before `ready` is set: what changed here
+    /// while the host was not running has to be known first
+    /// ([`crate::syncroot::Connection::scanned`]), or a change from Drive
+    /// would be shown over it.
+    pub fn start_after<H: ReadsHost + ListingsHost + Send + Sync + 'static>(
+        root: &Path,
         mut remote: Remote<H>,
         every: Duration,
+        ready: Arc<AtomicBool>,
     ) -> Follow {
         let stop = Arc::new(AtomicBool::new(false));
         let pins = Pins::new(root, populate(remote.provider().clone()));
@@ -55,12 +69,27 @@ impl Follow {
             std::thread::Builder::new()
                 .name("cfapi-follow".into())
                 .spawn(move || {
+                    while !ready.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        std::thread::park_timeout(Duration::from_millis(100));
+                    }
+                    let db = remote.provider().parts().db.clone();
+                    let mut showing = scan::behind(&db) != Behind::Nothing;
                     while !stop.load(Ordering::SeqCst) {
                         let applied = remote.poll(&mut |change| {
+                            if !showing {
+                                scan::set_showing(&db, true).map_err(|e| e.to_string())?;
+                                showing = true;
+                            }
                             apply(&root, change)?;
                             keep_pinned(&root, &pins, change);
                             Ok(())
                         });
+                        if applied.is_ok() && showing {
+                            match scan::set_showing(&db, false) {
+                                Ok(()) => showing = false,
+                                Err(error) => warn!(%error, "the store took no note"),
+                            }
+                        }
                         match applied {
                             Ok(0) => {}
                             Ok(applied) => debug!(applied, "applied changes from Drive"),
@@ -152,6 +181,9 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
             if std::fs::symlink_metadata(&from).is_err() {
                 return Ok(());
             }
+            if clear_the_way(&from, &to)? {
+                return Ok(());
+            }
             // A rename takes a placeholder out of sync, even ours: put back
             // what it was, or the watch would take it for a local edit.
             let was_in_sync = matches!(
@@ -168,6 +200,32 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
         }
         Change::Remove { path } => remove(&at(root, path)),
     }
+}
+
+/// Make sure that moving `from` to `to` replaces nothing Drive does not have.
+/// Returns whether the item is at `to` already.
+fn clear_the_way(from: &Path, to: &Path) -> Result<bool, String> {
+    let same_name = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+    if same_name || std::fs::symlink_metadata(to).is_err() {
+        return Ok(false);
+    }
+    let identity = |path: &Path| {
+        let state = open(path).and_then(|handle| placeholder_state(&handle));
+        state.ok().flatten().and_then(|(_, identity)| identity)
+    };
+    if let (Some(old), Some(new)) = (identity(from), identity(to))
+        && old.uid == new.uid
+    {
+        remove(from)?;
+        return Ok(true);
+    }
+    if all_in_sync(to) {
+        return Ok(false);
+    }
+    Err(format!(
+        "{} is in the way and is not on Drive yet",
+        to.display()
+    ))
 }
 
 /// Make the placeholder `item` in `folder`, unless it is there already. A

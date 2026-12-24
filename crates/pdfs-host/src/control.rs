@@ -18,6 +18,7 @@ use std::thread::JoinHandle;
 use anyhow::{Context as _, Result};
 use pdfs_cfapi::pin::Pin as PinState;
 use pdfs_cfapi::pinning::Pins;
+use pdfs_cfapi::watch::Problems;
 use pdfs_cfapi::{Provider, StandaloneHost};
 use pdfs_core::control::{Request, Response};
 use pdfs_vfs::drain::DrainHost as _;
@@ -40,6 +41,9 @@ pub struct Served {
     pub provider: Arc<Provider<StandaloneHost>>,
     pub host: DriveHost,
     pub pins: Pins,
+    /// Changes here that did not even reach the queue.
+    pub problems: Problems,
+    pub signed_out: Arc<AtomicBool>,
 }
 
 /// The pipe's listener; stopped on drop.
@@ -176,6 +180,12 @@ fn below_root(served: &Served, path: &str) -> PathBuf {
     }
 }
 
+/// `path` as the user knows it: from the root down.
+fn below(served: &Served, path: &Path) -> String {
+    let names = pdfs_cfapi::below_root(&served.root.to_string_lossy(), &path.to_string_lossy());
+    names.map_or_else(|| path.display().to_string(), |names| names.join("\\"))
+}
+
 fn error(message: impl Into<String>) -> Response {
     Response::Error {
         message: message.into(),
@@ -189,6 +199,10 @@ pub fn answer(served: &Served, request: Request) -> Response {
         Request::Status => {
             let pins = parts.cache.list_pins();
             let queued = parts.db.pending_op_counts().unwrap_or_default();
+            let problems = served.problems.list();
+            let problem = problems
+                .first()
+                .map(|(path, why)| format!("{}: {why}", below(served, path)));
             Response::Status {
                 username: served.username.clone(),
                 mountpoint: served.root.display().to_string(),
@@ -199,14 +213,14 @@ pub fn answer(served: &Served, request: Request) -> Response {
                 online: served.host.is_online(),
                 pending_uploads: queued.uploads.max(0) as u64,
                 pending_changes: queued.changes.max(0) as u64,
-                parked_uploads: 0,
-                failing_ops: 0,
-                failing_error: None,
+                parked_uploads: queued.parked.max(0) as u64,
+                failing_ops: queued.failing.max(0) as u64 + problems.len() as u64,
+                failing_error: queued.last_error.or(problem),
                 staged_bytes: 0,
                 staged_oldest_secs: 0,
                 paused: false,
                 paused_until: None,
-                session_expired: false,
+                session_expired: served.signed_out.load(Ordering::Acquire),
                 tokens_unsaved: pdfs_core::auth::tokens_unsaved(),
                 // The host does not start without its root.
                 root_error: None,
@@ -321,6 +335,8 @@ mod tests {
                 provider: f.provider.clone(),
                 host,
                 pins: Pins::new(&root, populate(f.provider.clone())),
+                problems: connection.problems(),
+                signed_out: Arc::new(AtomicBool::new(false)),
             },
         )
         .expect("listen");

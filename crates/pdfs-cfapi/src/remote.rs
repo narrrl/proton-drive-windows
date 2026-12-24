@@ -18,7 +18,7 @@
 //! placeholder the new identity and keeps the local bytes. Only a revision made
 //! elsewhere dehydrates the file, so its next open reads the new content.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use pdfs_drive::{DriveApi, node_revision_id};
@@ -27,14 +27,14 @@ use pdfs_vfs::listings::ListingsHost;
 use pdfs_vfs::names::{Listing, Platform};
 use pdfs_vfs::reads::ReadsHost;
 use pdfs_vfs::tree::State;
-use proton_drive_rs::DriveEventScopeId;
 use proton_drive_rs::proton_sdk::error::ProtonError;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
+use proton_drive_rs::{DriveEvent, DriveEventScopeId};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
 use crate::identity::Identity;
-use crate::provider::{Placeholder, Provider, placeholder};
+use crate::provider::{Placeholder, Provider, Shown, placeholder};
 
 /// What the sync root has to show for a change on Drive. Paths are the
 /// Windows names below the root, outermost first.
@@ -137,7 +137,7 @@ fn local_name(st: &State, parent: u64, uid: &NodeUid) -> Option<String> {
 
 /// The path of `ino` below the root `root`, in Windows names. `None` when it
 /// or a folder above it is not in the tree, or has no Windows name.
-fn local_path(st: &State, root: u64, ino: u64) -> Option<Vec<String>> {
+pub(crate) fn local_path(st: &State, root: u64, ino: u64) -> Option<Vec<String>> {
     let mut names = Vec::new();
     let mut at = ino;
     while at != root {
@@ -160,12 +160,21 @@ pub struct Remote<H> {
     drive: Arc<dyn DriveApi>,
     rt: Handle,
     changes: Changes,
+    /// Drive could not say where its feed stands when this was opened: what
+    /// Windows shows is compared with Drive at the first poll that gets
+    /// through.
+    stale: bool,
+    /// What the event a poll stopped at still has to show, and the event
+    /// itself unless it was a rebuild. The tree has these changes already, so
+    /// reading the event again would find nothing to do.
+    unfinished: Option<(Option<DriveEvent>, VecDeque<Change>)>,
 }
 
 impl<H: ReadsHost + ListingsHost> Remote<H> {
     /// Follow the volume of `provider`'s root from the cursor the store
     /// holds. With none, a first run, it starts at Drive's head: whatever
-    /// Windows lists from now on is current.
+    /// Windows lists from now on is current. Without a link the head is asked
+    /// for at the first poll that has one.
     pub fn open(
         provider: Arc<Provider<H>>,
         drive: Arc<dyn DriveApi>,
@@ -174,16 +183,24 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let scope = DriveEventScopeId::new(provider.root().volume_id.clone());
         let db = provider.parts().db.clone();
         let mut changes = Changes::open(drive.clone(), db, scope).map_err(RemoteError::Store)?;
-        if changes.needs_rebuild()
-            && let Some(head) = rt.block_on(changes.head()).map_err(RemoteError::Drive)?
-        {
-            changes.adopt(head).map_err(RemoteError::Store)?;
+        let mut stale = false;
+        if changes.needs_rebuild() {
+            match rt.block_on(changes.head()) {
+                Ok(Some(head)) => changes.adopt(head).map_err(RemoteError::Store)?,
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error, "where Drive's changes stand is not known yet");
+                    stale = true;
+                }
+            }
         }
         Ok(Remote {
             provider,
             drive,
             rt,
             changes,
+            stale,
+            unfinished: None,
         })
     }
 
@@ -195,7 +212,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
     /// Read what changed on Drive since the last poll, and hand what the
     /// root has to show for each event to `apply`, in order. An event is
     /// acknowledged once all its changes are applied; the first that fails
-    /// stops the poll, and the next one offers that event again. Returns how
+    /// stops the poll, and the next one goes on with that change. Returns how
     /// many changes were applied.
     ///
     /// Blocks on the services' runtime, so it must not run on one of its
@@ -205,6 +222,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         apply: &mut dyn FnMut(&Change) -> Result<(), String>,
     ) -> Result<usize, RemoteError> {
         let mut applied = 0;
+        self.finish(apply, &mut applied)?;
         let outcome = self.apply_events(apply, &mut applied);
         if outcome.is_err() {
             // The feed recorded the event it stopped at as seen, and would
@@ -219,11 +237,41 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         outcome.map(|()| applied)
     }
 
+    /// Apply what is left of the event the last poll stopped at.
+    fn finish(
+        &mut self,
+        apply: &mut dyn FnMut(&Change) -> Result<(), String>,
+        applied: &mut usize,
+    ) -> Result<(), RemoteError> {
+        let Some((event, changes)) = &mut self.unfinished else {
+            return Ok(());
+        };
+        while let Some(change) = changes.front() {
+            debug!(?change, "a change on Drive");
+            apply(change).map_err(RemoteError::Apply)?;
+            changes.pop_front();
+            *applied += 1;
+        }
+        if let Some(event) = event {
+            self.changes
+                .acknowledge(event, Ok(()))
+                .map_err(RemoteError::Store)?;
+        }
+        self.unfinished = None;
+        Ok(())
+    }
+
     fn apply_events(
         &mut self,
         apply: &mut dyn FnMut(&Change) -> Result<(), String>,
         applied: &mut usize,
     ) -> Result<(), RemoteError> {
+        if self.stale {
+            let changes = self.rebuild()?;
+            self.stale = false;
+            self.unfinished = Some((None, changes.into()));
+            return self.finish(apply, applied);
+        }
         let events = self
             .rt
             .block_on(self.changes.poll())
@@ -243,19 +291,13 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                 Some(Fact::Unbound { uid, .. }) => self.unbound(&uid),
                 Some(Fact::Rebuild) => self.rebuild()?,
             };
-            for change in &changes {
-                debug!(?change, "a change on Drive");
-                apply(change).map_err(RemoteError::Apply)?;
-                *applied += 1;
-            }
+            // A relisting adopted the head itself, and covers every event up
+            // to it, which the rest of this batch is part of.
+            self.unfinished = Some(((!rebuild).then_some(event), changes.into()));
+            self.finish(apply, applied)?;
             if rebuild {
-                // The relisting covers every event up to the head it adopted,
-                // which the rest of this batch is part of.
                 return Ok(());
             }
-            self.changes
-                .acknowledge(&event, Ok(()))
-                .map_err(RemoteError::Store)?;
         }
         Ok(())
     }
@@ -398,33 +440,14 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             .rt
             .block_on(self.changes.head())
             .map_err(RemoteError::Drive)?;
-        let parts = self.provider.parts();
-        // Every listed folder with what it showed, outermost first.
-        let mut folders: Vec<(NodeUid, Vec<String>, HashMap<NodeUid, Placeholder>)> = {
-            let st = parts.state();
-            let root = st.by_uid[self.provider.root()];
-            st.children
-                .keys()
-                .filter_map(|&ino| {
-                    let entry = st.entries.get(&ino)?;
-                    let path = local_path(&st, root, ino)?;
-                    let shown = st.children[&ino]
-                        .iter()
-                        .filter_map(|kid| st.entries.get(kid))
-                        .filter(|entry| !entry.unlinked)
-                        .filter_map(|kid| {
-                            let name = local_name(&st, ino, &kid.uid)?;
-                            Some((kid.uid.clone(), placeholder(&kid.node, &name)))
-                        })
-                        .collect();
-                    Some((entry.uid.clone(), path, shown))
-                })
-                .collect()
-        };
-        folders.sort_by_key(|(_, path, _)| path.len());
         let mut changes = Vec::new();
         let mut removed: Vec<Vec<String>> = Vec::new();
-        for (folder, path, shown) in folders {
+        for Shown {
+            uid: folder,
+            path,
+            items: shown,
+        } in self.provider.shown()
+        {
             if removed.iter().any(|gone| path.starts_with(gone)) {
                 continue;
             }
@@ -783,14 +806,15 @@ mod tests {
         r.f.drive.device().write("new.txt", b"fresh");
         let failed = r.remote.poll(&mut |_| Err("disk full".into()));
         assert!(matches!(failed, Err(RemoteError::Apply(_))));
-        // The tree took the node already, so it comes back as a refresh.
+        // The tree took the node already, so what was left to show is kept.
         let changes = r.poll();
         assert!(
             changes.iter().any(|c| matches!(
                 c,
-                Change::Refresh { path: p, .. } if *p == path(&["new.txt"])
+                Change::Create { item, .. } if item.name == "new.txt"
             )),
             "{changes:?}"
         );
+        assert!(r.poll().is_empty(), "and it is applied once");
     }
 }

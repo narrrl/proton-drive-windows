@@ -30,9 +30,25 @@ those changes.
 - **A per-user installer** (MSI) that starts the host at sign-in, adds Start menu entries, and
   turns the folder back into a plain folder when uninstalled. **`pdfs-host stop`** and
   **`pdfs-host unregister`** ([#8](https://github.com/narrrl/proton-drive-windows/pull/8)).
+- **The host starts without a network.** It ended at once when Drive could not be reached. Now files
+  on this device open, and changes wait for the link ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
+- **Status tells the whole state:** changes that keep failing and why, changes Drive did not take, and
+  a session that Proton ended ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
 
 ### Fixed
 
+- **Renaming a file no longer transfers it again.** Every renamed file was uploaded once more as a new
+  revision, and an online-only file was downloaded whole for that ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
+- **Saving a file no longer leaves a conflict copy.** Many programs save by writing the file anew. The
+  save went to a second file named `(sync-conflict …)`, and the file on Drive kept its old content
+  ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
+- **Changes made while the host was not running reach Drive.** Edits, new items, renames and moves
+  are found at the next start, and also when more changed at once than Windows could report. An item
+  deleted while the host was off comes back; delete it again to delete it on Drive ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
+- **A change Drive did not take is tried again** instead of being dropped until the next edit
+  ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
+- **A rename on Drive never replaces a local file that is not uploaded yet**
+  ([#12](https://github.com/narrrl/proton-drive-windows/pull/12)).
 - **A fresh checkout builds again.** The shared crates followed the Linux client's `main`, which had
   moved on. They are pinned to one commit now, `Cargo.lock` is checked in, and the SDK is
   proton-sdk 0.18.

@@ -75,6 +75,22 @@ pub enum Refusal {
     Failed,
 }
 
+impl<E: std::fmt::Debug> LocalError<E> {
+    /// Why, for the user.
+    pub fn reason(&self) -> String {
+        match self.refusal() {
+            Refusal::NotEmpty => "the folder is not empty on Drive".into(),
+            Refusal::Denied => "you may not change this item".into(),
+            Refusal::Exists => "Drive has an item of that name already".into(),
+            Refusal::Busy => "the item is in use".into(),
+            Refusal::Failed => match self {
+                LocalError::Unknown => "Drive does not know the item or its folder".into(),
+                other => format!("{other:?}"),
+            },
+        }
+    }
+}
+
 impl<E> LocalError<E> {
     pub fn refusal(&self) -> Refusal {
         match self {
@@ -190,6 +206,31 @@ where
         })
     }
 
+    /// The uid the tree knows the item of a placeholder by: the one Drive gave
+    /// it, where the placeholder still carries its stand-in.
+    pub fn known_as(&self, uid: &NodeUid) -> NodeUid {
+        if self.parts.state().by_uid.contains_key(uid) {
+            return uid.clone();
+        }
+        self.landed(uid).unwrap_or_else(|| uid.clone())
+    }
+
+    /// Whether the tree has `uid` in `folder`, not on its way to the trash.
+    pub fn holds(&self, folder: &NodeUid, uid: &NodeUid) -> bool {
+        let st = self.parts.state();
+        let (Some(folder), Some(ino)) = (st.by_uid.get(folder), st.by_uid.get(uid)) else {
+            return false;
+        };
+        st.entries
+            .get(ino)
+            .is_some_and(|e| e.parent == *folder && !e.unlinked)
+    }
+
+    /// The store behind the tree.
+    pub fn db(&self) -> &pdfs_store::db::Db {
+        &self.parts.db
+    }
+
     /// The uid Drive gave the node queued under the stand-in `uid`, once its
     /// create has landed.
     fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
@@ -262,10 +303,20 @@ where
         to: &Identity,
         local_name: &str,
     ) -> Result<(), LocalError<E>> {
-        let found = self.find(&id.uid)?;
-        let new_parent = self.find(&to.uid)?.ino;
+        self.rename_into(&id.uid, &to.uid, local_name)
+    }
+
+    /// [`Local::rename`] by uids alone.
+    pub fn rename_into(
+        &self,
+        uid: &NodeUid,
+        to: &NodeUid,
+        local_name: &str,
+    ) -> Result<(), LocalError<E>> {
+        let found = self.find(uid)?;
+        let new_parent = self.find(to)?.ino;
         let new_name = Platform::Windows.decode(local_name);
-        debug!(uid = %id.uid, from = found.name, to = new_name, "rename in the sync root");
+        debug!(%uid, from = found.name, to = new_name, "rename in the sync root");
         self.namespace.rename(
             found.parent,
             &found.name,
@@ -291,22 +342,49 @@ where
         Ok(())
     }
 
-    /// A new folder `local_name` appeared in the folder `parent`. Returns the
-    /// identity its placeholder carries.
+    /// What the folder `parent` holds under `local_name`, a name on disk, if
+    /// it is a folder or not as `is_dir` says. Matched without regard to case,
+    /// as NTFS matches.
+    fn named(&self, parent: u64, local_name: &str, is_dir: bool) -> Option<u64> {
+        let wanted = local_name.to_lowercase();
+        let st = self.parts.state();
+        st.children.get(&parent)?.iter().copied().find(|kid| {
+            st.entries.get(kid).is_some_and(|e| {
+                !e.unlinked
+                    && e.node.is_folder() == is_dir
+                    && Platform::Windows
+                        .encode(&e.node.name)
+                        .is_ok_and(|local| local.to_lowercase() == wanted)
+            })
+        })
+    }
+
+    /// A folder `local_name` that is no placeholder appeared in the folder
+    /// `parent`: a new one, or one that took the place of a folder Drive has,
+    /// which it then stands for. Returns the identity its placeholder carries.
     pub fn create_folder(
         &self,
         parent: &Identity,
         local_name: &str,
     ) -> Result<Identity, LocalError<E>> {
         let parent = self.find(&parent.uid)?.ino;
+        if let Some(known) = self.named(parent, local_name, true) {
+            return self.identity(known);
+        }
         let made = self
             .namespace
             .mkdir(parent, &Platform::Windows.decode(local_name))?;
         self.identity(made.ino)
     }
 
-    /// A new file `local_name` appeared in the folder `parent`, with the
-    /// content of `source`. Returns the identity its placeholder carries.
+    /// A file `local_name` that is no placeholder appeared in the folder
+    /// `parent`, with the content of `source`. Returns the identity its
+    /// placeholder carries.
+    ///
+    /// Most programs save a file by writing all of it anew, and Windows drops
+    /// the placeholder of a file overwritten like that. So under a name the
+    /// folder has already, it is the next revision of that file, not a second
+    /// file beside it.
     pub fn create_file(
         &self,
         parent: &Identity,
@@ -314,6 +392,12 @@ where
         source: &Path,
     ) -> Result<Identity, LocalError<E>> {
         let parent = self.find(&parent.uid)?.ino;
+        if let Some(known) = self.named(parent, local_name, false) {
+            let base = self.identity(known)?;
+            debug!(uid = %base.uid, name = local_name, "a file was replaced on disk");
+            self.commit(&base, source)?;
+            return self.identity(known);
+        }
         let made = self
             .namespace
             .create(parent, &Platform::Windows.decode(local_name))?;
@@ -414,6 +498,37 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    #[test]
+    fn a_file_replaced_on_disk_is_the_next_revision_of_the_same_file() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let before = r.item(&top, "a.txt");
+        let saved = r.f.dir.0.join("saved");
+        std::fs::write(&saved, b"omega").unwrap();
+        // NTFS matches names without regard to case.
+        let id = r.local.create_file(&top, "A.TXT", &saved).unwrap();
+        assert_eq!((id.uid, id.size), (before.uid, 5));
+        let tree = r.drained();
+        assert_eq!(tree.get("a.txt").cloned(), file_with(b"omega"));
+        let names: Vec<&String> = tree.keys().collect();
+        assert_eq!(
+            names,
+            ["a.txt", "big.bin", "docs", "docs/b.txt", "what?.txt"]
+        );
+    }
+
+    #[test]
+    fn a_folder_put_back_on_disk_stands_for_the_one_on_drive() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let docs = r.item(&top, "docs");
+        assert_eq!(r.local.create_folder(&top, "docs").unwrap().uid, docs.uid);
+        assert_eq!(
+            r.tree_names(&top),
+            ["a.txt", "big.bin", "docs", "what?.txt"]
+        );
     }
 
     /// A trash waits in the queue until the drain sends it, so a listing
