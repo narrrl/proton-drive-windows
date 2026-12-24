@@ -1,6 +1,7 @@
 # Configuration
 
 - [File locations](#file-locations)
+- [The settings window](#the-settings-window)
 - [config.json](#configjson)
 - [Environment variables](#environment-variables)
 - [Start at sign-in](#start-at-sign-in)
@@ -27,14 +28,28 @@ The database and the queue can hold the only copy of a change that is not upload
 delete `%LOCALAPPDATA%\narl\proton-drive-linux\data` while `pdfs-host status` shows changes
 waiting.
 
+## The settings window
+
+**Settings** in the menu of the icon in the notification area changes the two settings most people
+need. They apply at once.
+
+| Setting | Key in `config.json` |
+|---|---|
+| Cache for files read online, in GiB. `0` means no limit | `cache_budget` |
+| Tell me when a new version is out | `update_check` |
+
+A new version is told once, in a notification. After that the menu has **Get version …**, which opens
+its page. Nothing is downloaded or installed by itself.
+
 ## config.json
 
 The host reads the same `config.json` as the Linux client, and uses these keys. Others are
-ignored on Windows. Stop and start the host after a change.
+ignored on Windows. Stop and start the host after a change made in the file.
 
 | Key | Default | What it does |
 |---|---|---|
 | `cache_budget` | `5368709120` (5 GiB) | Soft limit of the block cache, in bytes. `0` means no limit. Downloaded files in the folder do not count toward it |
+| `update_check` | `false` | Ask GitHub once a day whether a newer version is out |
 | `small_uploads` | `true` | Upload a small file in one request instead of in blocks |
 
 For example:

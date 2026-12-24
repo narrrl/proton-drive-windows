@@ -47,6 +47,11 @@ those changes.
   the Visual C++ redistributable ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
 - **Trash, earlier versions, sharing, public links, "Shared with me", invitations and search** as
   commands of `pdfs-host`. The [command-line reference](CLI.md) has them all.
+- **A settings window,** opened from the icon's menu. It sets the size of the cache without a restart
+  ([#20](https://github.com/narrrl/proton-drive-windows/pull/20)).
+- **A notice about new versions,** for those who turn it on in the settings. The app then asks GitHub
+  once a day, tells you once, and keeps an entry in the menu that opens the release page
+  ([#20](https://github.com/narrrl/proton-drive-windows/pull/20)).
 - **`pdfs-host --version`** ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
 
 ### Changed

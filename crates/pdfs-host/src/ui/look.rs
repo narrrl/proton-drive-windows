@@ -50,13 +50,16 @@ pub enum Action {
     SignIn,
     SignOut,
     TakeOver,
+    /// Open the page of a newer release.
+    Update,
+    Settings,
     OpenLog,
     Help,
     Quit,
 }
 
 impl Action {
-    pub const ALL: [Action; 10] = [
+    pub const ALL: [Action; 12] = [
         Action::OpenFolder,
         Action::ShowFailing,
         Action::Pause,
@@ -64,6 +67,8 @@ impl Action {
         Action::SignIn,
         Action::SignOut,
         Action::TakeOver,
+        Action::Update,
+        Action::Settings,
         Action::OpenLog,
         Action::Help,
         Action::Quit,
@@ -78,6 +83,9 @@ impl Action {
             Action::SignIn => "&Sign in…",
             Action::SignOut => "Sign ou&t…",
             Action::TakeOver => "&Use this account here…",
+            // The menu names the version.
+            Action::Update => "&Get the new version",
+            Action::Settings => "S&ettings…",
             Action::OpenLog => "Open the &log",
             Action::Help => "&Help",
             Action::Quit => "&Quit",
@@ -89,7 +97,7 @@ impl Action {
 pub enum Item {
     /// Says something and does nothing.
     Line(String),
-    Do(Action, &'static str),
+    Do(Action, String),
     Separator,
 }
 
@@ -113,7 +121,8 @@ fn changes(n: u64) -> String {
 }
 
 impl Look {
-    pub fn of(standing: &Standing) -> Look {
+    /// `newer` is the version of a release to tell about.
+    pub fn of(standing: &Standing, newer: Option<&str>) -> Look {
         use Action::*;
         let (icon, text, actions, notice): (Icon, String, &[Action], _) = match standing {
             Standing::Starting => (Icon::Disconnected, "Starting…".into(), &[], None),
@@ -174,12 +183,15 @@ impl Look {
             menu.push(Item::Line(up.username.clone()));
         }
         menu.push(Item::Separator);
-        menu.extend(actions.iter().map(|&a| Item::Do(a, a.text())));
+        menu.extend(actions.iter().map(|&a| Item::Do(a, a.text().into())));
         if !actions.is_empty() {
             menu.push(Item::Separator);
         }
-        let last = [OpenLog, Help, Quit];
-        menu.extend(last.map(|a| Item::Do(a, a.text())));
+        if let Some(version) = newer {
+            menu.push(Item::Do(Update, format!("&Get version {version}")));
+        }
+        let last = [Settings, OpenLog, Help, Quit];
+        menu.extend(last.map(|a| Item::Do(a, a.text().into())));
         let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
         menu.insert(menu.len() - 1, Item::Line(version.into()));
         let click = match standing {
@@ -232,7 +244,7 @@ mod tests {
             ..Summary::default()
         };
         change(&mut summary);
-        Look::of(&Standing::Up(summary))
+        Look::of(&Standing::Up(summary), None)
     }
 
     fn does(look: &Look, action: Action) -> bool {
@@ -268,18 +280,31 @@ mod tests {
         assert!(!does(&running, Action::SignIn));
         let paused = up(|s| s.paused = true);
         assert!(does(&paused, Action::Resume) && !does(&paused, Action::Pause));
-        let out = Look::of(&Standing::SignedOut);
+        let out = Look::of(&Standing::SignedOut, None);
         assert!(does(&out, Action::SignIn) && !does(&out, Action::OpenFolder));
         assert_eq!(out.click, Some(Action::SignIn));
-        assert!(does(&Look::of(&Standing::OtherAccount), Action::TakeOver));
+        assert!(does(
+            &Look::of(&Standing::OtherAccount, None),
+            Action::TakeOver
+        ));
         for standing in [Standing::Starting, Standing::Failed("x".into())] {
-            assert!(does(&Look::of(&standing), Action::Quit));
+            assert!(does(&Look::of(&standing, None), Action::Quit));
+        }
+    }
+
+    #[test]
+    fn a_newer_release_is_in_every_menu() {
+        for standing in [Standing::SignedOut, Standing::Up(Summary::default())] {
+            assert!(!does(&Look::of(&standing, None), Action::Update));
+            let look = Look::of(&standing, Some("1.2.3"));
+            let item = Item::Do(Action::Update, "&Get version 1.2.3".into());
+            assert!(look.menu.contains(&item), "{:?}", look.menu);
         }
     }
 
     #[test]
     fn a_long_tooltip_is_cut_between_characters() {
-        let look = Look::of(&Standing::Failed("🗂".repeat(200)));
+        let look = Look::of(&Standing::Failed("🗂".repeat(200)), None);
         let tip = look.tip();
         assert!(tip.encode_utf16().count() <= 127);
         assert!(tip.ends_with('…'));

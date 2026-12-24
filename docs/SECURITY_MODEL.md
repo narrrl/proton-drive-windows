@@ -60,7 +60,11 @@ The client connects only to **Proton**, for the Drive and account API. The CAPTC
 browser. The host also asks Drive for one folder every minute, to tell whether Drive can be
 reached.
 
-There is no telemetry, no analytics and no update check.
+If you turn on **Tell me when a new version is out** in the settings, it also asks **GitHub** once a day
+for the latest release. GitHub then sees your network address and the version of the app, and
+nothing about your account. It is off unless you turn it on.
+
+There is no telemetry and no analytics.
 
 ## What this client does not protect against
 

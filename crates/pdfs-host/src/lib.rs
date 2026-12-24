@@ -34,9 +34,13 @@ mod run;
 mod service;
 #[cfg(any(windows, test))]
 mod services;
+#[cfg(any(windows, test))]
+mod settings;
 #[cfg(windows)]
 mod single;
 mod ui;
+#[cfg(any(windows, test))]
+mod update;
 
 use std::path::PathBuf;
 

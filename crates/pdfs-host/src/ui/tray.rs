@@ -17,9 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use super::look::{Action, Item, Look, Standing, cut};
-use super::{ico, signin};
+use super::{ico, settings, signin};
 use crate::run::End;
 use crate::service::Service;
+use crate::update::{self, Updates};
 
 /// The icon was clicked, or its notification was.
 const ICON: u32 = WM_APP + 1;
@@ -29,6 +30,8 @@ const CHANGED: u32 = WM_APP + 2;
 const ENDED: u32 = WM_APP + 3;
 /// The user started the app while it runs.
 const SHOW: u32 = WM_APP + 4;
+/// GitHub was asked for the latest release.
+const CHECKED: u32 = WM_APP + 5;
 
 /// The icon was chosen with the keyboard (`NIN_SELECT | NINF_KEY`), which the
 /// bindings leave out.
@@ -58,6 +61,16 @@ struct Tray {
     /// The user started the app: open the folder once it is served, or the
     /// sign-in when that is what is missing.
     show: Cell<bool>,
+    updates: Option<Updates>,
+    /// The version of a newer release, for a user who wants to know.
+    newer: RefCell<Option<String>>,
+    /// What a click on the notification shown last does, when it is not what
+    /// a click on the icon does.
+    told: Cell<Option<Action>>,
+}
+
+fn newer_release() -> Option<String> {
+    update::newer(&AppDirs::new().ok()?.load_config())
 }
 
 pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -185,6 +198,11 @@ pub fn run(dirs: AppDirs, background: bool) -> Result<()> {
         };
     };
     let service = Service::start(dirs, move || post(CHANGED), move || post(ENDED))?;
+    let updates = AppDirs::new()
+        .map_err(anyhow::Error::from)
+        .and_then(|dirs| Ok(Updates::start(dirs, move || post(CHECKED))?))
+        .inspect_err(|error| warn!(%error, "no check for new versions"))
+        .ok();
     let tray = Rc::new(Tray {
         hwnd,
         service: RefCell::new(Some(service)),
@@ -195,6 +213,9 @@ pub fn run(dirs: AppDirs, background: bool) -> Result<()> {
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         busy: Cell::new(false),
         show: Cell::new(!background),
+        updates,
+        newer: RefCell::new(newer_release()),
+        told: Cell::new(None),
     });
     TRAY.set(Some(tray.clone()));
     tray.refresh();
@@ -262,6 +283,7 @@ impl Tray {
                 self.show.set(true);
                 self.refresh();
             }
+            CHECKED => self.checked(),
             ICON => self.icon_event(wparam, lparam),
             WM_SETTINGCHANGE => {
                 if self.light.replace(light_taskbar()) != self.light.get() {
@@ -306,7 +328,7 @@ impl Tray {
     /// Bring the icon in line with how the service stands.
     fn refresh(&self) {
         let standing = self.standing();
-        let look = Look::of(&standing);
+        let look = Look::of(&standing, self.newer.borrow().as_deref());
         let before = self.look.replace(Some(look.clone()));
         if before.as_ref() != Some(&look) {
             self.put_icon(&look, before.as_ref());
@@ -350,6 +372,7 @@ impl Tray {
             data.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
             fill(&mut data.szInfo, notice);
             fill(&mut data.szInfoTitle, "Proton Drive");
+            self.told.set(None);
         }
         // SAFETY: `data` is as large as it says and outlives the calls.
         unsafe {
@@ -368,6 +391,26 @@ impl Tray {
         }
     }
 
+    /// Tell the user about a release the check just found, once: the menu
+    /// names it from then on.
+    fn checked(&self) {
+        let newer = newer_release();
+        let before = self.newer.replace(newer.clone());
+        if let Some(version) = newer.filter(|version| before.as_ref() != Some(version)) {
+            let mut data = self.data();
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+            let text = format!("Version {version} is out. Click here to see what is new.");
+            fill(&mut data.szInfo, &text);
+            fill(&mut data.szInfoTitle, "Proton Drive");
+            // SAFETY: `data` is as large as it says and outlives the call.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+                self.told.set(Some(Action::Update));
+            }
+        }
+        self.refresh();
+    }
+
     fn remove_icon(&self) {
         // SAFETY: the data is as large as it says and outlives the call.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data()) };
@@ -378,9 +421,12 @@ impl Tray {
             return;
         }
         match lparam.0 as u32 & 0xffff {
-            NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => {
+            event @ (NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK) => {
+                let told = (event == NIN_BALLOONUSERCLICK)
+                    .then(|| self.told.take())
+                    .flatten();
                 let click = self.look.borrow().as_ref().and_then(|look| look.click);
-                if let Some(action) = click {
+                if let Some(action) = told.or(click) {
                     self.act(action);
                 }
             }
@@ -401,7 +447,7 @@ impl Tray {
 
     /// Show the menu and return what the user chose.
     fn menu(&self, at: POINT) -> windows::core::Result<Option<Action>> {
-        let items = Look::of(&self.standing()).menu;
+        let items = Look::of(&self.standing(), self.newer.borrow().as_deref()).menu;
         // SAFETY: the menu is made, shown and destroyed here; the texts
         // outlive the calls that copy them.
         unsafe {
@@ -508,6 +554,31 @@ impl Tray {
                 if confirm(self.hwnd, text) {
                     self.show.set(true);
                     self.send(End::TakeOver);
+                }
+            }
+            Action::Update => {
+                // Cloned: opening it handles messages, which may set it anew.
+                let newer = self.newer.borrow().clone();
+                if let Some(version) = &newer {
+                    open(update::page(version));
+                }
+            }
+            Action::Settings => {
+                drop(served);
+                let Ok(dirs) = AppDirs::new() else { return };
+                let Some(saved) = settings::edit(self.hwnd, &dirs) else {
+                    return;
+                };
+                let served = self.service.borrow().as_ref().and_then(Service::served);
+                if let Some(served) = served {
+                    let cache = served.provider.parts().cache.clone();
+                    // A smaller cache is emptied down to its size at once,
+                    // which can be thousands of files.
+                    std::thread::spawn(move || cache.set_budget(saved.cache_budget));
+                }
+                self.newer.replace(newer_release());
+                if let Some(updates) = &self.updates {
+                    updates.settings_changed();
                 }
             }
             Action::OpenLog => {
