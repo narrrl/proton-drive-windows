@@ -75,6 +75,22 @@ pub enum Refusal {
     Failed,
 }
 
+impl<E: std::fmt::Debug> LocalError<E> {
+    /// Why, for the user.
+    pub fn reason(&self) -> String {
+        match self.refusal() {
+            Refusal::NotEmpty => "the folder is not empty on Drive".into(),
+            Refusal::Denied => "you may not change this item".into(),
+            Refusal::Exists => "Drive has an item of that name already".into(),
+            Refusal::Busy => "the item is in use".into(),
+            Refusal::Failed => match self {
+                LocalError::Unknown => "Drive does not know the item or its folder".into(),
+                other => format!("{other:?}"),
+            },
+        }
+    }
+}
+
 impl<E> LocalError<E> {
     pub fn refusal(&self) -> Refusal {
         match self {
@@ -190,6 +206,31 @@ where
         })
     }
 
+    /// The uid the tree knows the item of a placeholder by: the one Drive gave
+    /// it, where the placeholder still carries its stand-in.
+    pub fn known_as(&self, uid: &NodeUid) -> NodeUid {
+        if self.parts.state().by_uid.contains_key(uid) {
+            return uid.clone();
+        }
+        self.landed(uid).unwrap_or_else(|| uid.clone())
+    }
+
+    /// Whether the tree has `uid` in `folder`, not on its way to the trash.
+    pub fn holds(&self, folder: &NodeUid, uid: &NodeUid) -> bool {
+        let st = self.parts.state();
+        let (Some(folder), Some(ino)) = (st.by_uid.get(folder), st.by_uid.get(uid)) else {
+            return false;
+        };
+        st.entries
+            .get(ino)
+            .is_some_and(|e| e.parent == *folder && !e.unlinked)
+    }
+
+    /// The store behind the tree.
+    pub fn db(&self) -> &pdfs_store::db::Db {
+        &self.parts.db
+    }
+
     /// The uid Drive gave the node queued under the stand-in `uid`, once its
     /// create has landed.
     fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
@@ -262,10 +303,20 @@ where
         to: &Identity,
         local_name: &str,
     ) -> Result<(), LocalError<E>> {
-        let found = self.find(&id.uid)?;
-        let new_parent = self.find(&to.uid)?.ino;
+        self.rename_into(&id.uid, &to.uid, local_name)
+    }
+
+    /// [`Local::rename`] by uids alone.
+    pub fn rename_into(
+        &self,
+        uid: &NodeUid,
+        to: &NodeUid,
+        local_name: &str,
+    ) -> Result<(), LocalError<E>> {
+        let found = self.find(uid)?;
+        let new_parent = self.find(to)?.ino;
         let new_name = Platform::Windows.decode(local_name);
-        debug!(uid = %id.uid, from = found.name, to = new_name, "rename in the sync root");
+        debug!(%uid, from = found.name, to = new_name, "rename in the sync root");
         self.namespace.rename(
             found.parent,
             &found.name,

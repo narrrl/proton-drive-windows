@@ -30,6 +30,7 @@ pub mod pin;
 pub mod pinning;
 pub mod provider;
 pub mod remote;
+pub mod scan;
 #[cfg(windows)]
 pub mod syncroot;
 #[cfg(windows)]
@@ -38,7 +39,7 @@ pub mod watch;
 pub use host::StandaloneHost;
 pub use identity::Identity;
 pub use local::{Local, LocalError, Refusal, below_root};
-pub use provider::{Parts, Placeholder, Population, Provider};
+pub use provider::{Parts, Placeholder, Population, Provider, Shown};
 pub use remote::{Change, Remote};
 
 #[cfg(any(test, feature = "test-support"))]

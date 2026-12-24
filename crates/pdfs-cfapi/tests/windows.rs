@@ -420,17 +420,9 @@ fn always_keep_hydrates_and_free_up_space_drops_the_bytes() {
     assert_eq!(fetch(&b, &out.0), b"beta");
 }
 
-#[test]
-fn a_root_connected_again_after_a_restart_still_takes_changes() {
-    let f = Fixture::new();
-    let mut root = root(&f);
-    list(&root.path);
-    list(&root.path.join("docs"));
-
-    // The host ends and starts again: a new provider over the same store,
-    // whose tree knows nothing until it is restored, and Windows lists
-    // nothing again.
-    drop(root.connection.take());
+/// Start a host that ended: a new provider over the same store, whose tree
+/// knows nothing until it is restored, and Windows lists nothing again.
+fn start_again(f: &Fixture, root: &mut Root) -> DrainWorkers {
     let node =
         f.rt.block_on(pdfs_drive::DriveApi::get_node(&f.client, &f.drive.root()))
             .unwrap()
@@ -454,9 +446,128 @@ fn a_root_connected_again_after_a_restart_still_takes_changes() {
         parts.writes.clone(),
         f.drive.root(),
     );
-    let _drain = host.start_drain(2);
+    let drain = host.start_drain(2);
     let local = Arc::new(Local::new(parts.clone(), host));
-    root.connection = Some(syncroot::connect(&root.path, provider, local).expect("connect again"));
+    let connection = syncroot::connect(&root.path, provider, local).expect("connect again");
+    root.connection = Some(connection);
+    drain
+}
+
+/// Wait for the scan a connected root starts with.
+fn scanned(root: &Root) {
+    let done = root.connection.as_ref().unwrap().scanned();
+    eventually("the first scan ends", || {
+        done.load(std::sync::atomic::Ordering::SeqCst)
+    });
+}
+
+/// What the user did while the host was not running reaches Drive at the next
+/// start, and nothing is trashed there for being gone from the disk.
+#[test]
+fn changes_made_while_the_host_was_off_land_at_the_next_start() {
+    let f = Fixture::new();
+    let mut root = root(&f);
+    let out = TempDir::new("out");
+    list(&root.path);
+    list(&root.path.join("docs"));
+    let a = root.path.join("a.txt");
+    let b = root.path.join("docs").join("b.txt");
+    assert_eq!(fetch(&a, &out.0), b"alpha");
+    assert_eq!(fetch(&b, &out.0), b"beta");
+    let before = revision_on_drive(&f, "docs/b.txt");
+    std::thread::sleep(SETTLED);
+
+    drop(root.connection.take());
+    write_in_place(&a, "omega");
+    overwrite(&root.path.join("new.txt"), "made offline");
+    std::fs::create_dir(root.path.join("trip")).unwrap();
+    overwrite(&root.path.join("trip").join("day1.txt"), "sun");
+    cmd(&[
+        "move".as_ref(),
+        b.as_os_str(),
+        root.path.join("c.txt").as_os_str(),
+    ]);
+    cmd(&["del".as_ref(), root.path.join("what？.txt").as_os_str()]);
+    assert!(!root.path.join("what？.txt").exists());
+
+    let _drain = start_again(&f, &mut root);
+    scanned(&root);
+    eventually("the edit lands", || on_drive(&f, "a.txt", b"omega"));
+    eventually("the new file lands", || {
+        on_drive(&f, "new.txt", b"made offline")
+    });
+    eventually("the new folder lands", || {
+        on_drive(&f, "trip/day1.txt", b"sun")
+    });
+    eventually("the move lands", || on_drive(&f, "c.txt", b"beta"));
+    eventually("what was deleted is back", || {
+        root.path.join("what？.txt").exists()
+    });
+    std::thread::sleep(SETTLED);
+    assert_eq!(
+        revision_on_drive(&f, "c.txt"),
+        before,
+        "a move sends no bytes"
+    );
+    let mut all: Vec<String> = f.drive.tree().into_keys().collect();
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "a.txt",
+            "big.bin",
+            "c.txt",
+            "docs",
+            "new.txt",
+            "trip",
+            "trip/day1.txt",
+            "what?.txt"
+        ]
+    );
+    assert_eq!(fetch(&root.path.join("what？.txt"), &out.0), b"why");
+    assert!(
+        root.connection
+            .as_ref()
+            .unwrap()
+            .problems()
+            .list()
+            .is_empty()
+    );
+}
+
+/// A folder renamed while the host was off is renamed on Drive, and what it
+/// holds stays where it is.
+#[test]
+fn a_folder_renamed_while_the_host_was_off_is_renamed_on_drive() {
+    let f = Fixture::new();
+    let mut root = root(&f);
+    list(&root.path);
+    list(&root.path.join("docs"));
+    drop(root.connection.take());
+    let papers = root.path.join("papers");
+    cmd(&[
+        "move".as_ref(),
+        root.path.join("docs").as_os_str(),
+        papers.as_os_str(),
+    ]);
+    let _drain = start_again(&f, &mut root);
+    scanned(&root);
+    eventually("the rename lands", || on_drive(&f, "papers/b.txt", b"beta"));
+    std::thread::sleep(SETTLED);
+    assert!(f.drive.lookup("docs").is_none());
+    assert!(!root.path.join("docs").exists());
+    assert!(papers.join("b.txt").exists());
+}
+
+#[test]
+fn a_root_connected_again_after_a_restart_still_takes_changes() {
+    let f = Fixture::new();
+    let mut root = root(&f);
+    list(&root.path);
+    list(&root.path.join("docs"));
+
+    drop(root.connection.take());
+    let _drain = start_again(&f, &mut root);
 
     let b = root.path.join("docs").join("b.txt");
     cmd(&["del".as_ref(), b.as_os_str()]);
