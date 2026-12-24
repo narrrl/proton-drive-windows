@@ -14,17 +14,20 @@ use pdfs_cfapi::{Identity, Local, Provider, Remote, StandaloneHost, syncroot};
 use pdfs_core::auth;
 use pdfs_core::config::{AppDirs, app_dir_name};
 use pdfs_core::timestamp::now_secs;
+use pdfs_core::transfers::TransferRegistry;
 use pdfs_drive::DriveApi;
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::Db;
+use pdfs_vfs::sharing::Sharing;
 use pdfs_vfs::standalone::DriveHost;
 use proton_drive_rs::Node;
 use proton_drive_rs::proton_sdk::ProtonError;
 use tracing::{info, warn};
 
-use crate::control::{Control, Served};
+use crate::control::{Control, Served, node_at};
 use crate::link::{Hosts, Link, Standing};
 use crate::pause::Pause;
+use crate::services::Services;
 
 /// How often Drive's changes are read.
 const FOLLOW_EVERY: Duration = Duration::from_secs(15);
@@ -308,7 +311,7 @@ pub fn run(
         .block_on(auth::resume_client())
         .context("resume the session (run `pdfs-host login` first)")?;
     let client = client.with_small_file_upload(config.small_uploads.unwrap_or(true));
-    let drive: Arc<dyn DriveApi> = Arc::new(client);
+    let drive: Arc<dyn DriveApi> = Arc::new(client.clone());
     let (top, standing) = top_folder(rt.block_on(drive.get_my_files_folder()), &db)?;
     let pause = Pause::load(&db);
     let reads = StandaloneHost::default();
@@ -363,8 +366,23 @@ pub fn run(
         standing,
     );
     let local = Arc::new(Local::new(parts.clone(), host.clone()));
-    let connection = syncroot::connect(&path, provider.clone(), local)
+    let connection = syncroot::connect(&path, provider.clone(), local.clone())
         .with_context(|| format!("connect the sync root {}", path.display()))?;
+    let sharing = Sharing::new(
+        client,
+        drive.clone(),
+        rt.handle().clone(),
+        parts.cache.clone(),
+        TransferRegistry::new(),
+        parts.tree.clone(),
+    );
+    let services = Services::new(
+        host.clone(),
+        parts.db.clone(),
+        parts.cache.clone(),
+        Some(sharing),
+        node_at(path.clone(), move |uid| local.known_as(uid)),
+    );
     let served = Arc::new(Served {
         username: auth::load().map(|s| s.username).unwrap_or_default(),
         root: path.clone(),
@@ -373,6 +391,7 @@ pub fn run(
         pins: Pins::new(&path, populate(provider.clone())),
         problems: connection.problems(),
         signed_out: link.signed_out(),
+        services,
     });
     let control = Control::start(dirs.control_socket(), served.clone())?;
     let remote = Remote::open(provider.clone(), drive, rt.handle().clone())

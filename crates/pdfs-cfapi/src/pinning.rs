@@ -82,6 +82,14 @@ fn state_of(handle: &Owned, path: &Path) -> Result<Option<State>, String> {
     state(handle).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The Drive node the item at `path` stands for.
+pub fn identity_at(path: &Path) -> Result<Identity, String> {
+    let handle = open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    state_of(&handle, path)?
+        .and_then(|state| state.identity)
+        .ok_or_else(|| format!("{} is not an item of Proton Drive", path.display()))
+}
+
 /// Pin states of one sync root.
 #[derive(Clone)]
 pub struct Pins {

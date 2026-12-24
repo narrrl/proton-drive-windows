@@ -42,13 +42,14 @@ written in Rust, and built on the Windows Cloud Files API, the API OneDrive uses
   only in case) are shown with a reversible escape, the one rclone uses.
 - **An icon in the notification area** shows whether everything is uploaded, and pauses the sync,
   shows changes that keep failing, signs in and out, and opens the folder or the log.
+- **Trash, earlier versions, sharing and search** from a terminal: restore what was deleted or
+  overwritten, share by email or public link, and get files others share with you.
 - **Sign-in** in a window or a terminal, with two-factor authentication, a mailbox password and CAPTCHA. The session is
   kept in Windows Credential Manager.
 - **No administrator rights.** A per-user installer, and a background process that starts when
   you sign in to Windows.
 
-The Linux client's desktop app, Photos, sharing and synced folders are not part of the Windows
-client yet.
+The Linux client's desktop app, Photos and synced folders are not part of the Windows client yet.
 
 ## Install
 

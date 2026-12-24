@@ -9,6 +9,8 @@
 //!   a second one exits. `pdfs-hostw` does the same with an icon in the
 //!   notification area and no console; it is what starts at sign-in.
 //! - `pdfs-host pause` holds changes back until `pdfs-host resume`.
+//! - `pdfs-host trash`, `versions`, `share`, `search` and others ask the
+//!   running host; [`args`] has them all.
 //! - `pdfs-host stop` ends the running host; `pdfs-host unregister` also
 //!   turns the sync root back into a plain folder, for the uninstaller.
 //! - `pdfs-host reset` sets the folder of an earlier account aside.
@@ -17,6 +19,7 @@
 //! `%LOCALAPPDATA%`.
 
 mod account;
+mod args;
 mod cli;
 #[cfg(windows)]
 mod control;
@@ -29,120 +32,30 @@ mod pause;
 mod run;
 #[cfg(windows)]
 mod service;
+#[cfg(any(windows, test))]
+mod services;
 #[cfg(windows)]
 mod single;
 mod ui;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(not(windows))]
+use anyhow::bail;
+use clap::Parser as _;
 
-const USAGE: &str = "\
-usage: pdfs-host [run] [--root <folder>]
-       pdfs-host login [--server <url>] [<username>]
-       pdfs-host logout
-       pdfs-host status
-       pdfs-host pin <path>
-       pdfs-host unpin <path>
-       pdfs-host pins
-       pdfs-host pause
-       pdfs-host resume
-       pdfs-host stop
-       pdfs-host reset
-       pdfs-host unregister
-       pdfs-host --version";
-
-enum Command {
-    Run {
-        root: Option<PathBuf>,
-    },
-    Login {
-        server: Option<String>,
-        username: Option<String>,
-    },
-    Logout,
-    Status,
-    Pin {
-        path: String,
-    },
-    Unpin {
-        path: String,
-    },
-    Pins,
-    Pause,
-    Resume,
-    Stop,
-    Reset,
-    Unregister,
-    Help,
-    Version,
-}
-
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
-    let mut command = None::<String>;
-    let mut root = None;
-    let mut server = None;
-    let mut positional = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--root" => root = args.next().map(PathBuf::from),
-            "--server" => server = args.next(),
-            "-h" | "--help" => return Ok(Command::Help),
-            "-V" | "--version" => return Ok(Command::Version),
-            _ if command.is_none()
-                && matches!(
-                    arg.as_str(),
-                    "run"
-                        | "login"
-                        | "logout"
-                        | "status"
-                        | "pin"
-                        | "unpin"
-                        | "pins"
-                        | "pause"
-                        | "resume"
-                        | "stop"
-                        | "reset"
-                        | "unregister"
-                ) =>
-            {
-                command = Some(arg)
-            }
-            _ if arg.starts_with('-') => bail!("unknown option {arg}\n{USAGE}"),
-            _ => positional.push(arg),
-        }
-    }
-    let too_many = |n: usize| positional.len() > n;
-    Ok(match command.as_deref().unwrap_or("run") {
-        "login" if !too_many(1) && root.is_none() => Command::Login {
-            server,
-            username: positional.pop(),
-        },
-        "logout" if !too_many(0) && root.is_none() && server.is_none() => Command::Logout,
-        "run" if !too_many(0) && server.is_none() => Command::Run { root },
-        _ if root.is_some() || server.is_some() => bail!("{USAGE}"),
-        "status" if positional.is_empty() => Command::Status,
-        "pins" if positional.is_empty() => Command::Pins,
-        "pause" if positional.is_empty() => Command::Pause,
-        "resume" if positional.is_empty() => Command::Resume,
-        "stop" if positional.is_empty() => Command::Stop,
-        "reset" if positional.is_empty() => Command::Reset,
-        "unregister" if positional.is_empty() => Command::Unregister,
-        "pin" if positional.len() == 1 => Command::Pin {
-            path: positional.remove(0),
-        },
-        "unpin" if positional.len() == 1 => Command::Unpin {
-            path: positional.remove(0),
-        },
-        _ => bail!("{USAGE}"),
-    })
-}
+use crate::args::{Cli, Command, RunArgs};
 
 /// The console binary: the command its arguments name.
 pub fn main() -> Result<()> {
-    let command = parse(std::env::args().skip(1))?;
+    let cli = Cli::parse();
     let dirs = pdfs_core::config::AppDirs::new()?;
-    match command {
+    match cli.command.unwrap_or(Command::Run(cli.run)) {
+        Command::Run(RunArgs { root }) => {
+            log::to_file(&dirs.state_dir())?;
+            serve(&dirs, root)
+        }
         Command::Login { server, username } => {
             log::to_stderr();
             account::login(&dirs, server, username)
@@ -151,20 +64,6 @@ pub fn main() -> Result<()> {
             log::to_stderr();
             account::logout()
         }
-        Command::Help => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        Command::Version => {
-            println!("pdfs-host {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        Command::Status => cli::status(&dirs),
-        Command::Pins => cli::pins(&dirs),
-        Command::Pin { path } => cli::pin(&dirs, path, true),
-        Command::Unpin { path } => cli::pin(&dirs, path, false),
-        Command::Pause => cli::pause(&dirs, true),
-        Command::Resume => cli::pause(&dirs, false),
         Command::Stop => {
             log::to_stderr();
             stop()
@@ -177,10 +76,7 @@ pub fn main() -> Result<()> {
             log::to_stderr();
             unregister(&dirs)
         }
-        Command::Run { root } => {
-            log::to_file(&dirs.state_dir())?;
-            serve(&dirs, root)
-        }
+        command => cli::ask_host(&dirs, command),
     }
 }
 
@@ -300,64 +196,4 @@ fn serve(dirs: &pdfs_core::config::AppDirs, root: Option<PathBuf>) -> Result<()>
 #[cfg(not(windows))]
 fn serve(_dirs: &pdfs_core::config::AppDirs, _root: Option<PathBuf>) -> Result<()> {
     bail!("pdfs-host serves a Cloud Files sync root, which only Windows has")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(line: &str) -> impl Iterator<Item = String> {
-        line.split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-            .into_iter()
-    }
-
-    #[test]
-    fn no_command_runs() {
-        assert!(matches!(parse(args("")), Ok(Command::Run { root: None })));
-        assert!(matches!(
-            parse(args("--root D:\\Drive")),
-            Ok(Command::Run { root: Some(_) })
-        ));
-    }
-
-    #[test]
-    fn login_takes_a_server_and_a_username() {
-        let Ok(Command::Login { server, username }) =
-            parse(args("login --server https://axion.example me"))
-        else {
-            panic!("not a login");
-        };
-        assert_eq!(server.as_deref(), Some("https://axion.example"));
-        assert_eq!(username.as_deref(), Some("me"));
-    }
-
-    #[test]
-    fn options_that_do_not_belong_are_refused() {
-        assert!(parse(args("logout --root x")).is_err());
-        assert!(parse(args("run --server x")).is_err());
-        assert!(parse(args("login a b")).is_err());
-        assert!(parse(args("--verbose")).is_err());
-        assert!(parse(args("pin")).is_err());
-        assert!(parse(args("pin a --root x")).is_err());
-    }
-
-    #[test]
-    fn pin_takes_one_path() {
-        assert!(matches!(parse(args("pin docs")), Ok(Command::Pin { path }) if path == "docs"));
-        assert!(matches!(
-            parse(args("unpin a.txt")),
-            Ok(Command::Unpin { .. })
-        ));
-        assert!(matches!(parse(args("status")), Ok(Command::Status)));
-        assert!(matches!(parse(args("stop")), Ok(Command::Stop)));
-        assert!(matches!(parse(args("unregister")), Ok(Command::Unregister)));
-        assert!(matches!(parse(args("pause")), Ok(Command::Pause)));
-        assert!(matches!(parse(args("resume")), Ok(Command::Resume)));
-        assert!(matches!(parse(args("reset")), Ok(Command::Reset)));
-        assert!(matches!(parse(args("--version")), Ok(Command::Version)));
-        assert!(matches!(parse(args("pin --help")), Ok(Command::Help)));
-        assert!(parse(args("stop now")).is_err());
-    }
 }

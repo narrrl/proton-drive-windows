@@ -24,6 +24,7 @@ embed-resource = "3"
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 pdfs-core.workspace = true
 proton-drive-rs.workspace = true
 rpassword.workspace = true
@@ -40,5 +41,8 @@ pdfs-store.workspace = true
 pdfs-vfs.workspace = true
 windows.workspace = true
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 pdfs-cfapi = { path = "../pdfs-cfapi", features = ["test-support"] }
+pdfs-drive.workspace = true
+pdfs-store.workspace = true
+pdfs-vfs.workspace = true

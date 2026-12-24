@@ -40,11 +40,10 @@ In the order that helps most people first:
 | Item | Notes |
 |---|---|
 | Tell the user about a new version | The Linux client already checks for updates; the Windows host does not use it. A winget package could follow |
-| Public links, sharing and "Shared with me" | The logic is in `pdfs-fuse` on Linux and has to move into a shared crate first |
-| Trash and earlier versions | Same |
+| Windows for trash, versions and sharing | Today these are commands of `pdfs-host`. Entries in Explorer's menu could come first |
+| "Shared with me" in the folder | Today `pdfs-host shared-get` downloads one file |
 | Synced folders | Sync an ordinary folder such as Documents. `pdfs-sync` is not built for Windows today. Its local side needs Windows file identities and a change watcher |
 | A settings window | Cache size, bandwidth limits, the folder's place. Today these are in `config.json` |
-| Search | The index is shared; the host does not answer searches |
 | The full `pdfs` command line | `pdfs-cli` depends on `pdfs-fuse` and `pdfs-daemon`, which are Linux only |
 | ARM64 build | CI and the installer are x64 only |
 | Photos | Proton Gallery already runs on Windows, so a second photo app here may not be worth it |
@@ -58,7 +57,8 @@ In the order that helps most people first:
 | My files as a folder, on-demand files, offline changes | Yes | Yes |
 | Keep on this device, free up space | Yes | Yes, in Explorer's menu |
 | Tray, sign-in window, pause | Yes | Yes |
-| Sharing, trash, versions, search, activity | Yes | No |
+| Sharing, trash, versions, search | Yes | As commands |
+| Activity | Yes | No |
 | Synced folders and computers | Yes | No |
 | Photos | Yes | No |
 | Desktop app | Yes (GTK) | No |
