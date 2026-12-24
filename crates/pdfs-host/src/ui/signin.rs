@@ -159,7 +159,12 @@ pub fn sign_in(owner: HWND, dirs: AppDirs) -> bool {
             field(USERNAME, FIELD, Rect(12, 20, 212, 13)),
             label(Rect(12, 39, 212, 9), "&Password"),
             field(PASSWORD, SECRET, Rect(12, 49, 212, 13)),
-            named(STATE, Rect(12, 68, 212, 34), ""),
+            named(
+                STATE,
+                Rect(12, 68, 212, 34),
+                "An unofficial client, not made or supported by Proton. Your password is not sent \
+                 to anyone: Proton checks it without seeing it.",
+            ),
             button(IDOK, Rect(118, 107, 50, 14), "Sign in"),
             button(IDCANCEL, Rect(174, 107, 50, 14), "Cancel"),
         ],
