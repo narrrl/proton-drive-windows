@@ -49,7 +49,8 @@ usage: pdfs-host [run] [--root <folder>]
        pdfs-host resume
        pdfs-host stop
        pdfs-host reset
-       pdfs-host unregister";
+       pdfs-host unregister
+       pdfs-host --version";
 
 enum Command {
     Run {
@@ -73,6 +74,8 @@ enum Command {
     Stop,
     Reset,
     Unregister,
+    Help,
+    Version,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
@@ -84,7 +87,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command> {
         match arg.as_str() {
             "--root" => root = args.next().map(PathBuf::from),
             "--server" => server = args.next(),
-            "-h" | "--help" => bail!("{USAGE}"),
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
             _ if command.is_none()
                 && matches!(
                     arg.as_str(),
@@ -146,6 +150,14 @@ pub fn main() -> Result<()> {
         Command::Logout => {
             log::to_stderr();
             account::logout()
+        }
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Command::Version => {
+            println!("pdfs-host {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
         Command::Status => cli::status(&dirs),
         Command::Pins => cli::pins(&dirs),
@@ -344,6 +356,8 @@ mod tests {
         assert!(matches!(parse(args("pause")), Ok(Command::Pause)));
         assert!(matches!(parse(args("resume")), Ok(Command::Resume)));
         assert!(matches!(parse(args("reset")), Ok(Command::Reset)));
+        assert!(matches!(parse(args("--version")), Ok(Command::Version)));
+        assert!(matches!(parse(args("pin --help")), Ok(Command::Help)));
         assert!(parse(args("stop now")).is_err());
     }
 }

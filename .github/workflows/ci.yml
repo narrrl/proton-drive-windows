@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release builds and tests with these jobs too.
+  workflow_call:
 
 permissions:
   contents: read
@@ -113,6 +115,9 @@ jobs:
           foreach ($exe in 'pdfs-host.exe', 'pdfs-hostw.exe') {
             if (-not (Test-Path (Join-Path $dir $exe))) { throw "$exe is not installed" }
           }
+          $version = & (Join-Path $dir 'pdfs-host.exe') --version
+          $want = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.version | Select-Object -First 1
+          if ($version -ne "pdfs-host $want") { throw "version: $version" }
           $start = (Get-ItemProperty $run).'Proton Drive (pdfs)'
           if ($start -notlike '*pdfs-hostw.exe*') { throw "no start at sign-in: $start" }
           if ($start -notlike '*--background') { throw "the start at sign-in opens a window: $start" }
@@ -160,6 +165,13 @@ jobs:
         with:
           name: pdfs-host-msi
           path: target/pdfs-host.msi
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfs-host-portable
+          path: target/pdfs-host-portable.zip
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: always()
