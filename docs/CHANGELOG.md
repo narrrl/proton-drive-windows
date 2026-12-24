@@ -43,6 +43,9 @@ those changes.
 - **`pdfs-host pause` and `resume`** ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
 - **`pdfs-host reset`** sets the folder of an earlier account aside ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
 - **Proton Drive in Explorer's navigation pane,** with its icon ([#14](https://github.com/narrrl/proton-drive-windows/pull/14)).
+- **A portable zip** next to the installer, for running without installing. Both start on a PC without
+  the Visual C++ redistributable ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
+- **`pdfs-host --version`** ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
 
 ### Changed
 

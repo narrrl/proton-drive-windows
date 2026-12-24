@@ -127,3 +127,16 @@ version together, so a new MSI replaces the old one. A component that holds a fi
   in `crates/pdfs-cfapi/tests/windows.rs`.
 - **A user-visible change:** the matching page under `docs/`, and the `[Unreleased]` section of
   [`docs/CHANGELOG.md`](CHANGELOG.md).
+
+## Releasing
+
+1. In a pull request, set `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and
+   rename `[Unreleased]` in `docs/CHANGELOG.md` to `[<version>] - <date>`, with a new empty
+   `[Unreleased]` above it. `packaging/release-notes.sh <version>` prints what the release page will
+   say.
+2. Start the **Release** workflow by hand on the branch. It does everything except publish.
+3. After the merge, tag the commit on `main` as `v<version>` and push the tag. The workflow checks that
+   the tag, `Cargo.toml` and the changelog agree, runs the whole CI, and publishes the installer, the
+   portable zip, `SHA256SUMS` and a build attestation.
+
+The files are not signed: that needs a code-signing certificate.

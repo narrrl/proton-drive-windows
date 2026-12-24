@@ -2,6 +2,7 @@
 
 - [Requirements](#requirements)
 - [The installer](#the-installer)
+- [The portable zip](#the-portable-zip)
 - [What the installer sets up](#what-the-installer-sets-up)
 - [Updating](#updating)
 - [Uninstalling](#uninstalling)
@@ -32,6 +33,12 @@ For a silent install, which also does not start the host at the end:
 ```powershell
 msiexec /i pdfs-host.msi /qn PDFS_NO_START=1
 ```
+
+## The portable zip
+
+`pdfs-host-portable.zip` holds the same two programs, for running without installing. Unzip it to a
+folder that stays, and start `pdfs-hostw.exe`. It sets up no start at sign-in, no Start menu entry and
+no uninstaller. Before you delete it, run `pdfs-host unregister`.
 
 ## What the installer sets up
 

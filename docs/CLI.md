@@ -9,6 +9,7 @@ $env:PATH += ";$env:LOCALAPPDATA\Programs\Proton Drive (pdfs)"
 ```
 
 Messages and errors are in English. Every command exits with a non-zero status when it fails.
+`pdfs-host --version` prints the version, and `--help` the commands.
 
 | Command | What it does |
 |---|---|

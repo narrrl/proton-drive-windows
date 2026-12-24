@@ -180,6 +180,8 @@ impl Look {
         }
         let last = [OpenLog, Help, Quit];
         menu.extend(last.map(|a| Item::Do(a, a.text())));
+        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        menu.insert(menu.len() - 1, Item::Line(version.into()));
         let click = match standing {
             Standing::Up(up) if up.session_expired => Some(SignIn),
             Standing::Up(up) if up.failing > 0 => Some(ShowFailing),
