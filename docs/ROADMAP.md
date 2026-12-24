@@ -39,16 +39,16 @@ In the order that helps most people first:
 
 | Item | Notes |
 |---|---|
-| Tell the user about a new version | The Linux client already checks for updates; the Windows host does not use it. A winget package could follow |
+| A winget package | The app tells about new versions, and the user installs them by hand |
 | Windows for trash, versions and sharing | Today these are commands of `pdfs-host`. Entries in Explorer's menu could come first |
 | "Shared with me" in the folder | Today `pdfs-host shared-get` downloads one file |
 | Synced folders | Sync an ordinary folder such as Documents. `pdfs-sync` is not built for Windows today. Its local side needs Windows file identities and a change watcher |
-| A settings window | Cache size, bandwidth limits, the folder's place. Today these are in `config.json` |
+| More in the settings window | It has the cache and the notice about new versions. Bandwidth limits and the folder's place are missing |
 | The full `pdfs` command line | `pdfs-cli` depends on `pdfs-fuse` and `pdfs-daemon`, which are Linux only |
 | ARM64 build | CI and the installer are x64 only |
 | Photos | Proton Gallery already runs on Windows, so a second photo app here may not be worth it |
 | Acceptance suite on Windows | `pdfs-acceptance` drives a mounted Linux client. Its cases could run against the sync root |
-| Translations | The tray menu and the sign-in window are English only |
+| Translations | The tray menu, the sign-in window and the settings are English only |
 
 ## Compared with the Linux client
 
@@ -57,6 +57,9 @@ In the order that helps most people first:
 | My files as a folder, on-demand files, offline changes | Yes | Yes |
 | Keep on this device, free up space | Yes | Yes, in Explorer's menu |
 | Tray, sign-in window, pause | Yes | Yes |
+| Settings window | Yes | Cache size and update notice |
+| Bandwidth limits | Yes | No |
+| Notice about new versions | Yes | Yes |
 | Sharing, trash, versions, search | Yes | As commands |
 | Activity | Yes | No |
 | Synced folders and computers | Yes | No |

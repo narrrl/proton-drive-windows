@@ -41,7 +41,8 @@ written in Rust, and built on the Windows Cloud Files API, the API OneDrive uses
 - **Names Windows cannot hold** (`a?.txt`, `CON.txt`, a trailing dot, two names that differ
   only in case) are shown with a reversible escape, the one rclone uses.
 - **An icon in the notification area** shows whether everything is uploaded, and pauses the sync,
-  shows changes that keep failing, signs in and out, and opens the folder or the log.
+  shows changes that keep failing, signs in and out, and opens the folder, the settings or the log.
+- **Tells you about new versions,** if you turn that on in the settings.
 - **Trash, earlier versions, sharing and search** from a terminal: restore what was deleted or
   overwritten, share by email or public link, and get files others share with you.
 - **Sign-in** in a window or a terminal, with two-factor authentication, a mailbox password and CAPTCHA. The session is
