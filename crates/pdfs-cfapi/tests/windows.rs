@@ -466,3 +466,23 @@ fn a_root_connected_again_after_a_restart_still_takes_changes() {
     );
     assert!(!b.exists());
 }
+
+/// What `dir`, Explorer and every program see of a file the user only
+/// renamed: the same content, still not downloaded, and no new revision.
+#[test]
+fn a_renamed_online_only_file_keeps_its_content_and_stays_online_only() {
+    let f = Fixture::new();
+    let root = root(&f);
+    let out = TempDir::new("out");
+    list(&root.path);
+    let from = root.path.join("big.bin");
+    let to = root.path.join("renamed.bin");
+    assert!(!hydrated(&from));
+    cmd(&["move".as_ref(), from.as_os_str(), to.as_os_str()]);
+    eventually("the rename lands", || f.drive.lookup("renamed.bin").is_some());
+    // The watch settles the path once it has been quiet.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(on_drive(&f, "renamed.bin", &f.big), "Drive keeps the content");
+    assert!(!hydrated(&to), "a rename downloads nothing");
+    assert_eq!(fetch(&to, &out.0), f.big);
+}
