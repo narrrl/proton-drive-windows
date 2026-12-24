@@ -11,10 +11,10 @@ repository = "https://github.com/narrrl/proton-drive-windows"
 
 [workspace.dependencies]
 # The shared services.
-pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", rev = "ae3be965189d1eb528279d0f4aa823125be14b96" }
-pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", rev = "ae3be965189d1eb528279d0f4aa823125be14b96" }
-pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", rev = "ae3be965189d1eb528279d0f4aa823125be14b96" }
-pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", rev = "ae3be965189d1eb528279d0f4aa823125be14b96" }
+pdfs-core = { git = "https://github.com/narrrl/proton-drive-linux", rev = "813e0746063a45fd6abb937bacc2b88bf4d9d7f3" }
+pdfs-drive = { git = "https://github.com/narrrl/proton-drive-linux", rev = "813e0746063a45fd6abb937bacc2b88bf4d9d7f3" }
+pdfs-store = { git = "https://github.com/narrrl/proton-drive-linux", rev = "813e0746063a45fd6abb937bacc2b88bf4d9d7f3" }
+pdfs-vfs = { git = "https://github.com/narrrl/proton-drive-linux", rev = "813e0746063a45fd6abb937bacc2b88bf4d9d7f3" }
 proton-drive-rs = "0.18.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 parking_lot = "0.12"

@@ -44,6 +44,8 @@ pub enum Standing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     OpenFolder,
+    /// List what went to Drive lately.
+    Activity,
     ShowFailing,
     Pause,
     Resume,
@@ -59,8 +61,9 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 12] = [
+    pub const ALL: [Action; 13] = [
         Action::OpenFolder,
+        Action::Activity,
         Action::ShowFailing,
         Action::Pause,
         Action::Resume,
@@ -77,6 +80,7 @@ impl Action {
     fn text(self) -> &'static str {
         match self {
             Action::OpenFolder => "&Open Proton Drive",
+            Action::Activity => "Recent &activity…",
             Action::ShowFailing => "Show &failing changes…",
             Action::Pause => "&Pause",
             Action::Resume => "&Resume",
@@ -151,10 +155,10 @@ impl Look {
             ),
             Standing::Up(up) => {
                 let actions: &[Action] = match (up.failing > 0, up.paused) {
-                    (true, true) => &[OpenFolder, ShowFailing, Resume, SignOut],
-                    (true, false) => &[OpenFolder, ShowFailing, Pause, SignOut],
-                    (false, true) => &[OpenFolder, Resume, SignOut],
-                    (false, false) => &[OpenFolder, Pause, SignOut],
+                    (true, true) => &[OpenFolder, ShowFailing, Activity, Resume, SignOut],
+                    (true, false) => &[OpenFolder, ShowFailing, Activity, Pause, SignOut],
+                    (false, true) => &[OpenFolder, Activity, Resume, SignOut],
+                    (false, false) => &[OpenFolder, Activity, Pause, SignOut],
                 };
                 let waiting = match up.waiting {
                     0 => String::new(),

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pdfs_core::control::ShareEntryKind;
 
+use crate::settings::parse_rate;
+
 /// Serves the Proton Drive folder, and asks the running host.
 #[derive(Debug, Parser)]
 #[command(
@@ -53,6 +55,21 @@ pub enum Command {
     Pause,
     /// Let changes go to Drive again.
     Resume,
+    /// Show what was sent to Drive lately, newest first.
+    Activity {
+        /// How many entries to show at most.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Cap uploads and downloads, or show the caps.
+    Limit {
+        /// Bytes per second, with K, M or G, such as `500K`. `0` for no limit.
+        #[arg(long, value_name = "RATE", value_parser = parse_rate)]
+        up: Option<u64>,
+        /// The same for downloads.
+        #[arg(long, value_name = "RATE", value_parser = parse_rate)]
+        down: Option<u64>,
+    },
     /// Search the names of files and folders that were listed on this device.
     Search {
         query: String,
@@ -296,6 +313,8 @@ mod tests {
             "--verbose",
             "pin",
             "stop now",
+            "limit 2M",
+            "limit --up fast",
             "restore",
             "share a.txt",
             "share a.txt b@example.org --role owner",
@@ -310,6 +329,13 @@ mod tests {
     #[test]
     fn commands_take_what_they_need() {
         assert!(matches!(command("pin docs"), Command::Pin { path } if path == "docs"));
+        assert!(matches!(
+            command("limit --up 2M"),
+            Command::Limit {
+                up: Some(2_097_152),
+                down: None
+            }
+        ));
         assert!(matches!(command("restore a~b c~d"), Command::Restore { uids } if uids.len() == 2));
         assert!(matches!(
             command("versions save a.txt id old.txt"),

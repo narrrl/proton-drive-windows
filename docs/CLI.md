@@ -25,6 +25,8 @@ Messages and errors are in English. Every command exits with a non-zero status w
 | [`versions`](#versions) | Earlier versions of a file |
 | [`share`, `members`, `share-role`, `unshare`, `public-link`, `shared`](#sharing) | What you share with others |
 | [`shared-with-me`, `shared-get`, `leave`, `invitations`](#shared-with-you) | What others share with you |
+| [`activity`](#activity) | What was sent to Drive lately |
+| [`limit`](#limit) | Cap uploads and downloads |
 | [`pause`](#pause-and-resume) | Hold changes back |
 | [`resume`](#pause-and-resume) | Let them go on |
 | [`stop`](#stop) | Stop the running host |
@@ -213,6 +215,29 @@ pdfs-host invitations reject <id>
 
 What others share with you is not in the Proton Drive folder. `shared-with-me` lists it, or a folder
 in it, and `shared-get` downloads a file of it. `leave` ends your access.
+
+## activity
+
+```
+pdfs-host activity [--limit <count>]
+```
+
+Lists what the host sent to Drive, newest first: uploads, deletes, restored versions, and changes that
+ended differently than asked, such as a new file whose name was taken. The host keeps the latest entries,
+also over a restart. The icon's menu has the same as **Recent activity**.
+
+Changes made on other devices are not listed.
+
+## limit
+
+```
+pdfs-host limit [--up <rate>] [--down <rate>]
+```
+
+Caps uploads and downloads. A rate is a number of bytes per second, with `K`, `M` or `G` for KiB, MiB or
+GiB, such as `500K` or `2M`. `0` removes a cap, and a cap that is not given stays. It applies at once and is
+kept. Without options, the command prints the caps. The [settings window](CONFIGURATION.md#the-settings-window)
+has the same.
 
 ## pause and resume
 

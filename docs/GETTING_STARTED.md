@@ -40,9 +40,9 @@ there, and drag the icon out to keep it in view.
 | Attention | A change keeps failing, or the folder is not available. Click it for the reason |
 | Sign in | Nobody is signed in, or Proton ended the session |
 
-A click opens the folder. A right-click opens the menu, with pause, sign-out, **Settings**, the log and
-**Quit**. The [settings](CONFIGURATION.md#the-settings-window) hold the size of the cache, and whether
-the app tells you about new versions.
+A click opens the folder. A right-click opens the menu, with **Recent activity**, pause, sign-out,
+**Settings**, the log and **Quit**. The [settings](CONFIGURATION.md#the-settings-window) hold the size of
+the cache, limits for uploads and downloads, and whether the app tells you about new versions.
 
 ## 3. Open your files
 

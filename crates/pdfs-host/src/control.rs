@@ -21,6 +21,7 @@ use pdfs_cfapi::pinning::{Pins, identity_at};
 use pdfs_cfapi::watch::Problems;
 use pdfs_cfapi::{Provider, StandaloneHost};
 use pdfs_core::CoreError;
+use pdfs_core::config::AppDirs;
 use pdfs_core::control::{Request, Response};
 use pdfs_core::timestamp::now_secs;
 use pdfs_store::db::FAILING_ATTEMPTS;
@@ -38,6 +39,7 @@ use windows::core::PCWSTR;
 
 use crate::link::Hosts;
 use crate::services::{NodeAt, Services, request_name};
+use crate::settings::limits_text;
 
 /// What a request reaches.
 pub struct Served {
@@ -60,6 +62,12 @@ impl Served {
         self.hosts.settle();
         tracing::info!(paused, until, "the user set the pause");
         Ok(())
+    }
+
+    /// Cap uploads and downloads at these bytes per second; 0 lifts a cap.
+    pub fn set_limits(&self, upload: u64, download: u64) {
+        self.hosts.changes.transfers().set_limits(upload, download);
+        tracing::info!(upload, download, "the user set the bandwidth limits");
     }
 
     /// Every change that keeps failing, with why, as the user knows it.
@@ -294,6 +302,23 @@ pub fn answer(served: &Served, request: Request) -> Response {
             },
             Err(message) => error(message),
         },
+        Request::SetBandwidthLimits { upload, download } => {
+            served.set_limits(upload, download);
+            let kept = AppDirs::new().and_then(|dirs| {
+                dirs.update_config(|config| {
+                    config.upload_limit = Some(upload);
+                    config.download_limit = Some(download);
+                })
+            });
+            match kept {
+                Ok(()) => Response::Ok {
+                    message: format!("Limits set: {}", limits_text(upload, download)),
+                },
+                Err(why) => error(format!(
+                    "the limits apply until the host stops; they could not be saved: {why}"
+                )),
+            }
+        }
         other => served.services.answer(other),
     }
 }
