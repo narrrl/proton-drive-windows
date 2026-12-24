@@ -30,7 +30,7 @@ client:
 | `pdfs-drive` | The `DriveApi` trait over the SDK client, and `FakeDrive`, the simulated Drive the tests use |
 | `pdfs-vfs` | The platform-free services: the tree (`State`), `Listings`, `Reads`, `Namespace`, `Files`, the queue and its `Drain`, the change feed (`Changes`), the name policy (`names`), and `standalone::DriveHost` |
 
-This repository takes them as git dependencies on `main`. A change to them lands there first,
+This repository takes them as git dependencies pinned to one commit. A change to them lands there first,
 with the Linux suite and the `windows-core` CI job (which builds and tests `pdfs-vfs` on Windows)
 green, and is then used here. [The development guide](DEVELOPMENT.md#working-on-the-shared-crates)
 shows how to try such a change before it lands.
@@ -46,6 +46,7 @@ repository's [`docs/WINDOWS.md`](https://github.com/narrrl/proton-drive-linux/bl
 | | `identity` | What each placeholder carries ([§4](#4-placeholders-and-their-identity)) | every platform |
 | | `local` | Maps a delete, rename, new item or edit onto `Namespace` and `Files` | every platform |
 | | `remote` | Turns Drive's change facts into placeholder changes | every platform |
+| | `scan` | What the disk and the tree disagree on, and which side is right ([§9](#9-a-restart)) | every platform |
 | | `pin` | What a pin state asks of a file | every platform |
 | | `fetch` | How much of a `FETCH_DATA` range to hand over | every platform |
 | | `syncroot` | Registers the root, connects the callbacks, routes them | Windows |
@@ -128,6 +129,7 @@ the fetch stops at its next chunk.
 | `NOTIFY_RENAME` | `rename` | `Namespace`: rename, also across folders |
 | A file placeholder out of sync (from the watch) | `commit` | `Files`: the whole file as the next revision, conflict-checked against the identity's revision |
 | A new file or folder (from the watch) | `create_file`, `create_folder` | `Namespace`, then `CfConvertToPlaceholder` |
+| A file that is no placeholder under a name the folder has (from the watch) | `create_file` | `Files`: the next revision of the file of that name, then `CfConvertToPlaceholder` |
 
 A refusal goes back to Windows as an NTSTATUS, so Explorer shows an error and the item stays:
 not empty, access denied, name collision, in use (`Busy`: tried again later), or unsuccessful.
@@ -136,6 +138,15 @@ The watch (`watch.rs`) listens on the root with `ReadDirectoryChangesW` and sett
 it has been quiet for 500 ms. A file its writer still holds fails to open with a sharing violation
 and is tried again. A placeholder in sync that changed is checked for its pin state
 ([§8](#8-pins)).
+
+A rename takes a file out of sync just as a write does. The watch tells them apart by
+`ModifiedDataSize`, the bytes written since the file was last in sync: with none, and the length
+unchanged, the file is put back in sync and nothing is transferred. A program that saves with
+`CREATE_ALWAYS` makes Windows drop the placeholder, so what it leaves looks like a new file; its
+name says which file it is.
+
+A change that is refused is tried again after 15 seconds, then less and less often up to every 15
+minutes, and is listed in `Problems` for `pdfs-host status` until it goes through.
 
 Every change goes to the queue in the store first, through the services, and
 `standalone::DriveHost`'s drain uploads it, the same drain the FUSE client uses.
@@ -184,6 +195,24 @@ records its folder as listed in the store, and `Provider::restore` puts every li
 into the tree from the store, before the root is connected. It reads only the store, so a host
 that starts offline still knows its placeholders.
 
+The watch hears nothing while the host is off. So once the root is connected, the watch reads every
+listed folder on disk and `scan::plan` compares it with the tree. The same happens when
+`ReadDirectoryChangesW` reports that records were lost.
+
+| On disk | What happens |
+|---|---|
+| No placeholder, or a file placeholder out of sync | Settled as a change the watch reported |
+| A placeholder in another place than in the tree | Renamed on Drive |
+| Missing | Put back as an online-only placeholder |
+
+Nothing is trashed on Drive because it is missing on disk: a folder that was moved away or lost
+would take the whole Drive with it.
+
+A difference can also come from Drive: the host may end after a change is in the tree and before it
+is on disk. The follower therefore sets a mark in the store while it applies changes. A start that
+finds the mark moves the item on disk instead of renaming it on Drive. The follower does not begin
+before the first comparison is through.
+
 ## 10. The host process
 
 `pdfs-host run` (and `pdfs-hostw.exe`, with no console) starts, in this order:
@@ -192,7 +221,8 @@ that starts offline still knows its placeholders.
    sent during the start is not lost. The single-instance mutex
    `Local\io.narl.<app dir>.host` was claimed before.
 2. The store (`cache.db`) and the content cache.
-3. The session from Credential Manager (`auth::resume_client`), and My files.
+3. The session from Credential Manager (`auth::resume_client`), and My files, from Drive or, when
+   Drive cannot be reached, from the store.
 4. `Provider::restore` ([§9](#9-a-restart)).
 5. The sync root's registration, again at every start (`CF_REGISTER_FLAG_UPDATE` for one
    registered before), and its path in `sync-root.txt`.
@@ -209,7 +239,7 @@ Its threads:
 | `watch` | Reads change records; a settler thread settles quiet paths |
 | `follow` | Polls Drive's changes every 15 s |
 | drain workers (4) | Upload the queue |
-| `link` | Reads the root every 60 s while Drive answers, every 10 s while it does not, and sets `DriveHost::set_online` |
+| `link` | Reads the root every 60 s while Drive answers, every 10 s while it does not, tells a lost link from an ended session, and sets the link state for the queue and for reads |
 | `control` | Takes pipe clients, one thread each |
 | `stop` | Waits on the stop event |
 | tokio runtime | Runs the Drive calls; the threads above block on it |

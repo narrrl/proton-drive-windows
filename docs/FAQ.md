@@ -37,6 +37,11 @@ MB per thousand items.
 **What happens to a change made while offline?**
 It is queued on disk and uploaded when Drive can be reached again, also after a restart.
 
+**What happens to a change made while the host is not running?**
+Edits, new files and folders, renames and moves are found and uploaded at the next start. A file
+deleted meanwhile comes back as an online-only file, because a folder that is missing for another
+reason must never empty your Drive. Delete it again while the host runs.
+
 **What if a file is changed here and on another device at the same time?**
 The upload checks which revision the file was made from. If Drive has a newer one, the local
 edit is kept as a conflict copy next to it, and nothing is overwritten.

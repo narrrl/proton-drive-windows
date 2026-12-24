@@ -90,11 +90,14 @@ Waiting:  2 uploads, 0 other changes
 ```
 
 - **Drive** is `not reachable` while the host cannot reach Drive. Changes wait, and files that
-  are not on this device cannot be opened.
+  are not on this device cannot be opened. It says so when Proton ended the session, which only
+  `pdfs-host login` repairs.
 - **Cache** is the host's own block cache. Downloaded files in the folder do not count toward
   it; Windows keeps those in the files themselves.
 - **Waiting** counts changes queued but not on Drive yet: uploads of new and edited files, and
   other changes (new folders, renames, moves, deletes).
+- **Failing** shows only when changes keep failing or Drive did not take them: how many, and why
+  one of them failed. They are tried again.
 
 Fails with `pdfs-host is not running` when no host runs.
 
