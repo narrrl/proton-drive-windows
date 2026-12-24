@@ -117,11 +117,12 @@ version together, so a new MSI replaces the old one. A component that holds a fi
 
 ## Common changes
 
-- **A new `pdfs-host` command:** the parser and usage text in `crates/pdfs-host/src/lib.rs`
+- **A new `pdfs-host` command:** the arguments in `crates/pdfs-host/src/args.rs`
   (with a parsing test), the command in `cli.rs` or its own module, and an entry in
   [`docs/CLI.md`](CLI.md).
-- **A new control request served on Windows:** `control::answer` in `crates/pdfs-host/src/control.rs`,
-  and the pipe test there. The protocol itself lives in proton-drive-linux's `pdfs-core`.
+- **A new control request served on Windows:** `crates/pdfs-host/src/services.rs` when it
+  needs nothing of Windows, with a test there; otherwise `control::answer` in `control.rs`, and the
+  pipe test there. The protocol itself lives in proton-drive-linux's `pdfs-core`.
 - **A new callback or Cloud Files call:** the decision goes into a module that builds everywhere,
   with tests on Linux; the Win32 call into `syncroot`, `watch`, `follow` or `pinning`, with a test
   in `crates/pdfs-cfapi/tests/windows.rs`.

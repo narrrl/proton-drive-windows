@@ -45,6 +45,8 @@ those changes.
 - **Proton Drive in Explorer's navigation pane,** with its icon ([#14](https://github.com/narrrl/proton-drive-windows/pull/14)).
 - **A portable zip** next to the installer, for running without installing. Both start on a PC without
   the Visual C++ redistributable ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
+- **Trash, earlier versions, sharing, public links, "Shared with me", invitations and search** as
+  commands of `pdfs-host`. The [command-line reference](CLI.md) has them all.
 - **`pdfs-host --version`** ([#15](https://github.com/narrrl/proton-drive-windows/pull/15)).
 
 ### Changed

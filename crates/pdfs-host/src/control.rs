@@ -17,12 +17,14 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result};
 use pdfs_cfapi::pin::Pin as PinState;
-use pdfs_cfapi::pinning::Pins;
+use pdfs_cfapi::pinning::{Pins, identity_at};
 use pdfs_cfapi::watch::Problems;
 use pdfs_cfapi::{Provider, StandaloneHost};
+use pdfs_core::CoreError;
 use pdfs_core::control::{Request, Response};
 use pdfs_core::timestamp::now_secs;
 use pdfs_store::db::FAILING_ATTEMPTS;
+use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -35,6 +37,7 @@ use windows::Win32::System::Pipes::{
 use windows::core::PCWSTR;
 
 use crate::link::Hosts;
+use crate::services::{NodeAt, Services, request_name};
 
 /// What a request reaches.
 pub struct Served {
@@ -46,6 +49,7 @@ pub struct Served {
     /// Changes here that did not even reach the queue.
     pub problems: Problems,
     pub signed_out: Arc<AtomicBool>,
+    pub services: Services,
 }
 
 impl Served {
@@ -192,7 +196,7 @@ fn serve(stream: File, served: &Served) {
     }
     let response = match serde_json::from_str::<Request>(line.trim()) {
         Ok(request) => {
-            debug!(?request, "control request");
+            debug!(request = request_name(&request), "control request");
             answer(served, request)
         }
         Err(error) => self::error(format!("not a request: {error}")),
@@ -205,14 +209,28 @@ fn serve(stream: File, served: &Served) {
     let _ = stream.write_all(&out).and_then(|()| stream.flush());
 }
 
-/// `path` as the CLI gave it: absolute, or below the root.
-fn below_root(served: &Served, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_path_buf()
+/// `path` as the CLI gave it: absolute, or below `root`. Refused outside it.
+fn in_root(root: &Path, path: &str) -> Result<PathBuf, String> {
+    // An absolute path replaces the root it is joined to.
+    let full = root.join(path);
+    if full.starts_with(root) {
+        Ok(full)
     } else {
-        served.root.join(path)
+        Err(format!("{} is not in {}", full.display(), root.display()))
     }
+}
+
+/// Finds the Drive node of a path below `root`. `known_as` gives the uid Drive
+/// has for an item whose placeholder still carries the one it was made with.
+pub fn node_at(
+    root: PathBuf,
+    known_as: impl Fn(&NodeUid) -> NodeUid + Send + Sync + 'static,
+) -> NodeAt {
+    Box::new(move |path| {
+        let full = in_root(&root, path).map_err(CoreError::invalid)?;
+        let identity = identity_at(&full).map_err(CoreError::not_found)?;
+        Ok(known_as(&identity.uid))
+    })
 }
 
 /// `path` as the user knows it: from the root down.
@@ -276,34 +294,20 @@ pub fn answer(served: &Served, request: Request) -> Response {
             },
             Err(message) => error(message),
         },
-        other => error(format!(
-            "the Windows host does not serve {} yet",
-            serde_json::to_value(&other)
-                .ok()
-                .and_then(|v| match v {
-                    serde_json::Value::String(name) => Some(name),
-                    serde_json::Value::Object(map) => map.keys().next().cloned(),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "this request".into())
-        )),
+        other => served.services.answer(other),
     }
 }
 
 fn pin(served: &Served, path: &str, state: PinState) -> Response {
-    let full = below_root(served, path);
+    let full = match in_root(&served.root, path) {
+        Ok(full) => full,
+        Err(message) => return error(message),
+    };
     let shown = full
         .strip_prefix(&served.root)
         .unwrap_or(&full)
         .display()
         .to_string();
-    if !full.starts_with(&served.root) {
-        return error(format!(
-            "{} is not in {}",
-            full.display(),
-            served.root.display()
-        ));
-    }
     let identity = match served.pins.set(&full, state) {
         Ok(identity) => identity,
         Err(message) => return error(message),
@@ -372,7 +376,16 @@ mod tests {
         let host = f.drive_host();
         let _drain = host.start_drain(1);
         let local = Arc::new(Local::new(f.provider.parts().clone(), host.clone()));
-        let connection = syncroot::connect(&root, f.provider.clone(), local).expect("connect");
+        let connection =
+            syncroot::connect(&root, f.provider.clone(), local.clone()).expect("connect");
+        let parts = f.provider.parts();
+        let services = Services::new(
+            host.clone(),
+            parts.db.clone(),
+            parts.cache.clone(),
+            None,
+            node_at(root.clone(), move |uid| local.known_as(uid)),
+        );
         let pipe = PathBuf::from(format!(r"\\.\pipe\pdfs-host-test-{}", std::process::id()));
         let pause = Pause::load(&f.provider.parts().db);
         let hosts = Hosts::new(host, StandaloneHost::default(), pause);
@@ -386,6 +399,7 @@ mod tests {
                 pins: Pins::new(&root, populate(f.provider.clone())),
                 problems: connection.problems(),
                 signed_out: Arc::new(AtomicBool::new(false)),
+                services,
             }),
         )
         .expect("listen");
@@ -458,6 +472,20 @@ mod tests {
             panic!("no pin list");
         };
         assert!(pins.is_empty());
+
+        // An item is found by its path in the folder, relative or not.
+        for path in ["a.txt".to_owned(), a.display().to_string()] {
+            let answer = send(&pipe, &Request::ListRevisions { path });
+            assert!(
+                matches!(&answer, Ok(Response::Revisions { items }) if items.len() == 1),
+                "{answer:?}"
+            );
+        }
+        let outside = Request::ListRevisions {
+            path: r"C:\Windows\win.ini".into(),
+        };
+        let answer = send(&pipe, &outside);
+        assert!(matches!(answer, Ok(Response::Error { .. })), "{answer:?}");
 
         let answer = send(
             &pipe,

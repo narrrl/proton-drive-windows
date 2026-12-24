@@ -58,7 +58,9 @@ repository's [`docs/WINDOWS.md`](https://github.com/narrrl/proton-drive-linux/bl
 | | `service` | Runs `run` on a thread behind the icon, and ends and starts it as the user signs in and out | Windows |
 | | `ui` | The notification area icon, its menu, and the sign-in window. `look`, `ico` and `template` hold what they show | Windows; `look`, `ico` and `template` everywhere |
 | | `pause` | The pause the user asked for, kept in the store | Windows |
-| | `control`, `cli` | The control pipe and the commands that use it | Windows; `cli` everywhere |
+| | `control` | The control pipe | Windows |
+| | `services` | Answers for the trash, versions, sharing and search | Windows, and tests everywhere |
+| | `args`, `cli` | The command line, and the commands that ask the running host | every platform |
 | | `account` | `login` and `logout` | every platform |
 | | `link` | Whether Drive can be reached | Windows |
 | | `single` | One host per user, and the stop signal | Windows |
@@ -268,8 +270,10 @@ per-monitor scaling) into both programs.
 
 `pdfs-core`'s control protocol, one JSON line each way, over the named pipe
 `\\.\pipe\io.narl.<app dir>.<USERNAME>` in place of the Unix socket. `control::send` reaches it
-on Windows. The host serves `Status`, `Pin`, `Unpin` and `ListPins` and `SetSyncPaused`, and answers every other
-request with an error. See the [security model](SECURITY_MODEL.md#who-can-use-the-client) for who
+on Windows. The host itself answers `Status`, `Pin`, `Unpin`, `ListPins` and `SetSyncPaused`. `services` answers
+the requests for the trash, versions, sharing and search, with the services of `pdfs-vfs` the Linux
+daemon uses. Every other request gets an error. A path is resolved through the identity in its
+placeholder, so a file is found by what it is on Drive, not by its name. See the [security model](SECURITY_MODEL.md#who-can-use-the-client) for who
 can connect.
 
 ## 12. Names

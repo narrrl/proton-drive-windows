@@ -20,6 +20,11 @@ Messages and errors are in English. Every command exits with a non-zero status w
 | [`pin`](#pin-and-unpin) | Keep a file or folder on this device |
 | [`unpin`](#pin-and-unpin) | Free a file's or folder's space |
 | [`pins`](#pins) | List what was pinned with `pin` |
+| [`search`](#search) | Find files and folders by name |
+| [`trash`, `restore`, `delete-forever`, `empty-trash`](#trash) | What was deleted |
+| [`versions`](#versions) | Earlier versions of a file |
+| [`share`, `members`, `share-role`, `unshare`, `public-link`, `shared`](#sharing) | What you share with others |
+| [`shared-with-me`, `shared-get`, `leave`, `invitations`](#shared-with-you) | What others share with you |
 | [`pause`](#pause-and-resume) | Hold changes back |
 | [`resume`](#pause-and-resume) | Let them go on |
 | [`stop`](#stop) | Stop the running host |
@@ -35,7 +40,7 @@ at sign-in, it opens nothing by itself.
 ## login
 
 ```
-pdfs-host login [<username>]
+pdfs-host login [--server <url>] [<username>]
 ```
 
 Signs in and stores the session in Windows Credential Manager. It asks for what it needs:
@@ -135,6 +140,79 @@ pdfs-host pins
 
 Lists what was pinned with `pin`, by its path below the Proton Drive folder. Items pinned in
 Explorer are kept as well, but are not listed yet.
+
+## search
+
+```
+pdfs-host search <words> [--limit <n>]
+```
+
+Finds files and folders by name, and prints their paths below the Proton Drive folder. It knows
+the folders that were listed on this device, not what is only on Drive.
+
+## trash
+
+```
+pdfs-host trash [--folder <uid>]
+pdfs-host restore <uid>...
+pdfs-host delete-forever <uid>...
+pdfs-host empty-trash
+```
+
+`trash` lists what is in the trash of Proton Drive, with the uid of each item in brackets. The other
+commands take that uid. `--folder` shows what a trashed folder holds. A restored item shows in the
+folder again within about 15 seconds.
+
+`delete-forever` and `empty-trash` delete for good, at once and without asking.
+
+## versions
+
+```
+pdfs-host versions list <path>
+pdfs-host versions restore <path> <id>
+pdfs-host versions save <path> <id> <new file>
+pdfs-host versions rm <path> <id>
+```
+
+`list` shows the versions Drive keeps of a file, with the id of each in brackets; `*` marks the
+current one. `restore` makes an earlier version the current one. `save` writes a version to another
+file, which must not exist yet. `rm` deletes a version for good, without asking.
+
+`<path>` is the same as for [`pin`](#pin-and-unpin). A file that is not uploaded yet has no versions,
+and cannot be shared.
+
+## Sharing
+
+```
+pdfs-host share <path> <email>... [--role viewer|editor|admin] [--message <text>]
+pdfs-host members <path>
+pdfs-host share-role <path> <id> member|proton|external viewer|editor|admin
+pdfs-host unshare <path> [<id> member|proton|external]
+pdfs-host public-link create <path> [--role viewer|editor] [--password <text>] [--expires <seconds since 1970>]
+pdfs-host public-link remove <path> <id>
+pdfs-host shared
+```
+
+`share` invites people by email, as viewers when no role is given. `members` lists who has access,
+the open invitations and the public link; `share-role` and `unshare` take the id and the first word
+of its lines. `unshare` without an id removes everybody and the public link. `shared` lists what you
+share.
+
+A password on the command line can end up in the history of the shell.
+
+## Shared with you
+
+```
+pdfs-host shared-with-me [<uid>]
+pdfs-host shared-get <uid> <new file>
+pdfs-host leave <uid>
+pdfs-host invitations list
+pdfs-host invitations accept <id>
+pdfs-host invitations reject <id>
+```
+
+What others share with you is not in the Proton Drive folder. `shared-with-me` lists it, or a folder
+in it, and `shared-get` downloads a file of it. `leave` ends your access.
 
 ## pause and resume
 
