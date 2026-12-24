@@ -42,6 +42,7 @@ those changes.
   replaces the console and its Start menu entry ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
 - **`pdfs-host pause` and `resume`** ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
 - **`pdfs-host reset`** sets the folder of an earlier account aside ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
+- **Proton Drive in Explorer's navigation pane,** with its icon ([#14](https://github.com/narrrl/proton-drive-windows/pull/14)).
 
 ### Changed
 

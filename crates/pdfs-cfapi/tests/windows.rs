@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use pdfs_cfapi::follow::Follow;
+use pdfs_cfapi::shell;
 use pdfs_cfapi::syncroot::{self, Connection};
 use pdfs_cfapi::test_support::{Fixture, TempDir};
 use pdfs_cfapi::{Local, Remote, StandaloneHost};
@@ -76,6 +77,11 @@ fn root(f: &Fixture) -> Root {
 }
 
 fn root_at(f: &Fixture, name: &str) -> Root {
+    root_after(f, name, |_| {})
+}
+
+/// A root on which `before` ran before it was registered.
+fn root_after(f: &Fixture, name: &str, before: impl FnOnce(&Path)) -> Root {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("debug")
         .with_test_writer()
@@ -87,6 +93,7 @@ fn root_at(f: &Fixture, name: &str) -> Root {
     let dir = TempDir::new("root");
     let path = dir.0.join(name);
     std::fs::create_dir(&path).unwrap();
+    before(&path);
     syncroot::register(
         &path,
         "Proton Drive (test)",
@@ -756,4 +763,49 @@ fn a_renamed_folder_still_follows_drive() {
     std::thread::sleep(SETTLED);
     f.drive.device().trash("papers");
     eventually("the folder goes", || !papers.exists());
+}
+
+/// The user's keys below `Desktop\NameSpace`, where Explorer finds the entries
+/// of its navigation pane, by the id of their sync root.
+/// `GetCurrentSyncRoots` lists only a packaged app's own roots.
+fn navigation_pane() -> String {
+    let out = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace",
+            "/s",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_root_in_explorers_navigation_pane_is_served_like_any_other() {
+    let f = Fixture::new();
+    let entry = shell::Entry {
+        key: "pdfs-test",
+        name: "Proton Drive (entry test)",
+        version: "0.1",
+        icon: r"%SystemRoot%\System32\imageres.dll,3",
+    };
+    let identity = f.provider.root_identity();
+    let mut root = root_after(&f, "Proton Drive", |path| {
+        shell::announce(path, &entry, &identity).expect("announce");
+        // Again, as at every start of the host.
+        shell::announce(path, &entry, &identity).expect("announce again");
+    });
+    let entries = navigation_pane();
+    assert_eq!(entries.matches("!pdfs-test").count(), 1, "{entries}");
+
+    let out = TempDir::new("out");
+    list(&root.path);
+    assert_eq!(fetch(&root.path.join("a.txt"), &out.0), b"alpha");
+    list(&root.path.join("docs"));
+
+    // Refused while the root is connected.
+    drop(root.connection.take());
+    shell::withdraw(entry.key).expect("withdraw");
+    let entries = navigation_pane();
+    assert!(!entries.contains("!pdfs-test"), "{entries}");
 }

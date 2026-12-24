@@ -18,10 +18,6 @@ Yes. Files and names are encrypted with your Proton keys before they leave the c
 Proton's own apps. On this computer, downloaded files are plain files in the folder. See the
 [security model](SECURITY_MODEL.md).
 
-**Why is it not in Explorer's navigation pane?**
-Windows shows a cloud provider there only for an app with package identity, which needs a signed
-package. Until there is one, pin `%USERPROFILE%\Proton Drive` to Quick access.
-
 **Why does SmartScreen warn about the installer?**
 The installer is not signed yet. Signing needs a code-signing certificate.
 
