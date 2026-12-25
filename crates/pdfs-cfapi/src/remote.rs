@@ -224,6 +224,15 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let mut applied = 0;
         self.finish(apply, &mut applied)?;
         let outcome = self.apply_events(apply, &mut applied);
+        // Only now that what the events changed is in the database too, and
+        // with what could not be written there made up for.
+        let db = self.provider.parts().db.clone();
+        let saved = db
+            .repair_lost_tree_writes()
+            .and_then(|()| self.changes.save());
+        if let Err(error) = saved {
+            warn!(%error, "storing the event cursor failed; trying again after the next poll");
+        }
         if outcome.is_err() {
             // The feed recorded the event it stopped at as seen, and would
             // skip it. Started again from the stored cursor, it offers it
@@ -724,6 +733,38 @@ mod tests {
             !changes.iter().any(|c| matches!(c, Change::Create { .. })),
             "{changes:?}"
         );
+    }
+
+    /// The cursor is stored with [`Changes::save`], not with each event.
+    #[test]
+    fn a_restarted_host_goes_on_after_what_it_applied() {
+        let mut r = root();
+        let stored = |r: &Root| r.f.provider.parts().db.get_event_cursor().unwrap();
+        let before = stored(&r);
+        r.f.drive.device().write("late.txt", b"late");
+        assert!(!r.poll().is_empty());
+        assert_ne!(stored(&r), before, "the cursor follows what was applied");
+
+        r.f.drive.device().write("refused.txt", b"later");
+        r.f.drive.device().write("last.txt", b"last");
+        let reached = stored(&r);
+        r.remote
+            .poll(&mut |_| Err("Windows says no".into()))
+            .unwrap_err();
+        assert_eq!(stored(&r), reached, "a refused change is not passed");
+
+        r.remote = Remote::open(
+            r.f.provider.clone(),
+            Arc::new(r.f.client.clone()),
+            r.f.rt.handle().clone(),
+        )
+        .unwrap();
+        r.poll();
+        let caught_up = stored(&r);
+        assert_ne!(caught_up, reached);
+        r.f.drive.device().write("one-more.txt", b"more");
+        r.poll();
+        assert_ne!(stored(&r), caught_up);
     }
 
     #[test]

@@ -168,7 +168,7 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
             .filter_map(|(uid, _, _)| nodes.get(uid))
             .map(|node| st.intern(parent, (*node).clone()))
             .collect();
-        st.children.insert(parent, inos);
+        st.children.insert(parent, inos.into());
         // Recorded in the store, so a later start knows Windows has listed
         // this folder and does not ask again ([`Provider::restore`]).
         st.record_listed(folder.clone());
