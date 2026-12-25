@@ -159,6 +159,7 @@ pub fn plan(shown: &[Shown], look: &Look, behind: Behind) -> Vec<Step> {
         let Some(place) = places.get(&id.uid) else {
             if *in_sync && behind == Behind::Disk {
                 moves.push(Step::Show(Change::Remove {
+                    uid: id.uid.clone(),
                     path: seen.path.clone(),
                 }));
             }
@@ -170,6 +171,7 @@ pub fn plan(shown: &[Shown], look: &Look, behind: Behind) -> Vec<Step> {
                     let mut to = folder.clone();
                     to.push(place.item.name.clone());
                     moves.push(Step::Show(Change::Move {
+                        uid: id.uid.clone(),
                         from: seen.path.clone(),
                         to,
                     }));
@@ -382,10 +384,10 @@ mod tests {
                     Step::Show(Change::Create { folder, item }) => {
                         format!("create {}/{}", folder.join("/"), item.name)
                     }
-                    Step::Show(Change::Move { from, to }) => {
+                    Step::Show(Change::Move { from, to, .. }) => {
                         format!("move {} to {}", from.join("/"), to.join("/"))
                     }
-                    Step::Show(Change::Remove { path }) => format!("remove {}", path.join("/")),
+                    Step::Show(Change::Remove { path, .. }) => format!("remove {}", path.join("/")),
                     Step::Show(Change::Refresh { path, .. }) => {
                         format!("refresh {}", path.join("/"))
                     }

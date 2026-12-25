@@ -28,11 +28,11 @@ use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::Identity;
 use crate::pinning::{Pins, Populate, state};
-use crate::provider::Placeholder;
+use crate::provider::{Parts, Placeholder};
 use crate::remote::{Change, RefreshAction, Remote, refresh_action};
 use crate::scan::{self, Behind};
 use crate::syncroot::{create_info, fs_metadata, wide};
-use crate::watch::{Owned, open, placeholder_state};
+use crate::watch::{Owned, open, peek, placeholder_state};
 
 /// What the follower waits for.
 #[derive(Clone)]
@@ -89,7 +89,8 @@ impl Follow {
                     while !gate.ready.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
                         std::thread::park_timeout(Duration::from_millis(100));
                     }
-                    let db = remote.provider().parts().db.clone();
+                    let parts = remote.provider().parts().clone();
+                    let db = parts.db.clone();
                     let mut showing = scan::behind(&db) != Behind::Nothing;
                     while !stop.load(Ordering::SeqCst) {
                         if gate.held.load(Ordering::SeqCst) {
@@ -101,7 +102,7 @@ impl Follow {
                                 scan::set_showing(&db, true).map_err(|e| e.to_string())?;
                                 showing = true;
                             }
-                            apply(&root, change)?;
+                            apply(&root, &parts, change)?;
                             keep_pinned(&root, &pins, change);
                             Ok(())
                         });
@@ -173,7 +174,22 @@ fn at(root: &Path, names: &[String]) -> PathBuf {
 }
 
 /// Apply one change to the sync root at `root`.
-pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
+pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> {
+    // The change names a place, and the user may have put something else there
+    // since: that is not what Drive moved, changed or deleted.
+    let meant = match change {
+        Change::Create { .. } => None,
+        Change::Refresh { path, identity, .. } => Some((path, &identity.uid)),
+        Change::Move { uid, from, .. } => Some((from, uid)),
+        Change::Remove { uid, path } => Some((path, uid)),
+    };
+    if let Some((path, uid)) = meant
+        && let Some(on_disk) = identity_of(&at(root, path))
+        && parts.is_another(&on_disk.uid, uid)
+    {
+        debug!(?path, %uid, on_disk = %on_disk.uid, "another item is there now");
+        return Ok(());
+    }
     match change {
         Change::Create { folder, item } => create(&at(root, folder), item),
         Change::Refresh {
@@ -200,7 +216,7 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
             }
             refresh(&target, identity, *is_dir, *dehydrate)
         }
-        Change::Move { from, to } => {
+        Change::Move { from, to, .. } => {
             let (from, to) = (at(root, from), at(root, to));
             if std::fs::symlink_metadata(&from).is_err() {
                 return Ok(());
@@ -222,7 +238,7 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
             }
             Ok(())
         }
-        Change::Remove { path } => remove(&at(root, path)),
+        Change::Remove { path, .. } => remove(&at(root, path)),
     }
 }
 
@@ -233,11 +249,7 @@ fn clear_the_way(from: &Path, to: &Path) -> Result<bool, String> {
     if same_name || std::fs::symlink_metadata(to).is_err() {
         return Ok(false);
     }
-    let identity = |path: &Path| {
-        let state = open(path).and_then(|handle| placeholder_state(&handle));
-        state.ok().flatten().and_then(|(_, identity)| identity)
-    };
-    if let (Some(old), Some(new)) = (identity(from), identity(to))
+    if let (Some(old), Some(new)) = (identity_of(from), identity_of(to))
         && old.uid == new.uid
     {
         remove(from)?;
@@ -250,6 +262,12 @@ fn clear_the_way(from: &Path, to: &Path) -> Result<bool, String> {
         "{} is in the way and is not on Drive yet",
         to.display()
     ))
+}
+
+/// What the placeholder at `path` stands for.
+fn identity_of(path: &Path) -> Option<Identity> {
+    let state = peek(path).and_then(|handle| placeholder_state(&handle));
+    state.ok().flatten().and_then(|(_, identity)| identity)
 }
 
 /// Make the placeholder `item` in `folder`, unless it is there already. A

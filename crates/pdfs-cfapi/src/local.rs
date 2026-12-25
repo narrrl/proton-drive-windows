@@ -24,8 +24,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use pdfs_drive::{node_revision_id, node_size, parse_uid};
-use pdfs_store::db::local_lid;
+use pdfs_drive::{node_revision_id, node_size};
 use pdfs_vfs::files::{FileError, Files, FilesHost, LocalBase};
 use pdfs_vfs::names::Platform;
 use pdfs_vfs::namespace::{Namespace, NamespaceError, NamespaceHost, RenameFlags};
@@ -218,7 +217,7 @@ where
         // Asked apart from the tree: the store is not read under its lock.
         let landed = match known {
             Some(_) => None,
-            None => self.landed(uid),
+            None => self.parts.landed(uid),
         };
         let st = self.parts.state();
         let ino = match (known, landed) {
@@ -241,7 +240,7 @@ where
         if self.parts.state().by_uid.contains_key(uid) {
             return uid.clone();
         }
-        self.landed(uid).unwrap_or_else(|| uid.clone())
+        self.parts.landed(uid).unwrap_or_else(|| uid.clone())
     }
 
     /// Whether the tree has `uid` in `folder`, not on its way to the trash.
@@ -266,10 +265,12 @@ where
                 is_dir: false,
                 dehydrate: true,
             } => {
-                if self.parts.edit_on_its_way(&identity.uid) {
+                if self.parts.on_its_way(&identity.uid).edit {
                     return None;
                 }
-                let dehydrate = !self.parts.sealed_here(&identity.uid, &identity.revision);
+                let dehydrate = !self
+                    .parts
+                    .tree_sealed_here(&identity.uid, &identity.revision);
                 Some(Change::Refresh {
                     path,
                     identity,
@@ -281,22 +282,14 @@ where
         }
     }
 
+    /// The tree and store behind the services.
+    pub fn parts(&self) -> &Parts {
+        &self.parts
+    }
+
     /// The store behind the tree.
     pub fn db(&self) -> &pdfs_store::db::Db {
         &self.parts.db
-    }
-
-    /// The uid Drive gave the node queued under the stand-in `uid`, once its
-    /// create has landed.
-    fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
-        let lid = local_lid(&uid.to_string())?;
-        self.parts
-            .db
-            .uid_of_lid(lid)
-            .ok()
-            .flatten()
-            .and_then(|real| parse_uid(&real))
-            .filter(|real| real != uid)
     }
 
     /// The identity a placeholder for the tree's node `ino` carries.

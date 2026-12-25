@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pdfs_core::lockrank::{Rank, Ranked};
-use pdfs_drive::{DriveApi, node_revision_id};
+use pdfs_drive::{DriveApi, node_revision_id, parse_uid};
 use pdfs_store::cache::ContentCache;
-use pdfs_store::db::{Db, OP_REVISION};
+use pdfs_store::db::{Db, OP_RENAME, OP_REVISION, OP_TRASH, local_lid};
 use pdfs_vfs::listings::{ListError, Listings, ListingsHost};
 use pdfs_vfs::names::{Listing, Omitted, Platform};
 use pdfs_vfs::reads::{ReadError, ReadState, Reads, ReadsHost};
@@ -70,31 +70,95 @@ impl Parts {
         StateGuard::new(self.tree.lock(), &self.db)
     }
 
-    /// Whether an edit of `uid` made here is not through to Drive yet. Until it
-    /// is, the store may not know the revision it makes.
-    pub fn edit_on_its_way(&self, uid: &NodeUid) -> bool {
-        self.writes.is_queued(uid)
-            // The store also knows those an earlier run queued. If it cannot
-            // say, the file is left alone for now.
-            || self
-                .db
-                .has_pending_op(&uid.to_string(), OP_REVISION)
-                .unwrap_or(true)
+    /// What of `uid` changed here and is not through to Drive yet.
+    pub fn on_its_way(&self, uid: &NodeUid) -> OnItsWay {
+        let key = uid.to_string();
+        // The store also knows what an earlier run queued. If it cannot say,
+        // the item is left alone for now.
+        let queued = |kind| self.db.has_pending_op(&key, kind).unwrap_or(true);
+        OnItsWay {
+            edit: self.writes.is_queued(uid) || queued(OP_REVISION),
+            rename: queued(OP_RENAME),
+            trash: self.writes.hidden().contains(uid) || queued(OP_TRASH),
+        }
     }
 
-    /// Whether `uid` now has `revision` because this machine sealed it.
-    pub fn sealed_here(&self, uid: &NodeUid, revision: &Option<String>) -> bool {
-        let Some(revision) = revision else {
+    /// Whether the revision `node` has was made here.
+    pub fn sealed_here(&self, node: &Node) -> bool {
+        let NodeKind::File { content_sha1, .. } = &node.kind else {
             return false;
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
+        let uid = node.uid.to_string();
+        let revision = node_revision_id(node);
+        let known = self.db.own_sealed_rev(&uid, now).ok().flatten();
+        revision.is_some() && revision == known
+            // A host killed right after an upload never learned the revision
+            // it made. The bytes it sent say the same.
+            || content_sha1
+                .as_ref()
+                .is_some_and(|sha1| self.db.sent_upload(&uid, sha1, now).unwrap_or(false))
+    }
+
+    /// [`Parts::sealed_here`] for the revision the tree has for `uid`, which
+    /// must be `revision`.
+    pub fn tree_sealed_here(&self, uid: &NodeUid, revision: &Option<String>) -> bool {
+        let node = {
+            let st = self.state();
+            let entry = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino));
+            entry.map(|entry| entry.node.clone())
+        };
+        node.is_some_and(|node| node_revision_id(&node) == *revision && self.sealed_here(&node))
+    }
+
+    /// The uid Drive gave the node queued under the stand-in `uid`, once its
+    /// create has landed.
+    pub fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
+        let lid = local_lid(&uid.to_string())?;
         self.db
-            .own_sealed_rev(&uid.to_string(), now)
+            .uid_of_lid(lid)
             .ok()
             .flatten()
-            .is_some_and(|own| own == *revision)
+            .and_then(|real| parse_uid(&real))
+            .filter(|real| real != uid)
+    }
+
+    /// Whether the placeholder that carries `on_disk` is another item than
+    /// `meant`: one the tree has too. A stand-in the store no longer knows is
+    /// that of an item gone from Drive, so it can be the one meant.
+    pub fn is_another(&self, on_disk: &NodeUid, meant: &NodeUid) -> bool {
+        let known = |uid: &NodeUid| self.state().by_uid.contains_key(uid);
+        if on_disk == meant {
+            return false;
+        }
+        if known(on_disk) {
+            return true;
+        }
+        self.landed(on_disk)
+            .is_some_and(|real| real != *meant && known(&real))
+    }
+}
+
+/// What changed here and is not through to Drive yet. Until it is, what Drive
+/// says of the item is older than what the disk shows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OnItsWay {
+    pub edit: bool,
+    pub rename: bool,
+    pub trash: bool,
+}
+
+impl OnItsWay {
+    /// What is on its way in either of two looks. What Drive said between
+    /// them may be from before.
+    pub fn or(self, other: OnItsWay) -> OnItsWay {
+        OnItsWay {
+            edit: self.edit || other.edit,
+            rename: self.rename || other.rename,
+            trash: self.trash || other.trash,
+        }
     }
 }
 

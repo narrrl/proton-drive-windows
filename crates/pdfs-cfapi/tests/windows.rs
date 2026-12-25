@@ -317,6 +317,28 @@ fn a_new_file_and_a_new_folder_with_a_file_land_on_drive() {
     });
 }
 
+/// A program that keeps a log opens it only to append. Windows then leaves the
+/// placeholder in sync.
+#[test]
+fn what_is_only_appended_lands_on_drive() {
+    let f = Fixture::new();
+    let root = root(&f);
+    list(&root.path);
+    let log = root.path.join("a.txt");
+    powershell(&log, "[void][IO.File]::ReadAllText($p)");
+    powershell(
+        &log,
+        "$s = New-Object IO.FileStream($p, [IO.FileMode]::Append, \
+           [Security.AccessControl.FileSystemRights]::AppendData, \
+           [IO.FileShare]::ReadWrite, 4096, [IO.FileOptions]::None); \
+         $b = [Text.Encoding]::ASCII.GetBytes(' and more'); \
+         $s.Write($b, 0, $b.Length); $s.Close()",
+    );
+    eventually("the longer log lands", || {
+        on_drive(&f, "a.txt", b"alpha and more")
+    });
+}
+
 /// A new account has nothing on Drive. The folder still opens, and takes files.
 #[test]
 fn an_empty_drive_lists_and_takes_a_file() {

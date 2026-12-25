@@ -55,10 +55,15 @@ pub enum Change {
         is_dir: bool,
         dehydrate: bool,
     },
-    /// Move the item at `from` to `to`.
-    Move { from: Vec<String>, to: Vec<String> },
-    /// Take the item at `path` out of the root.
-    Remove { path: Vec<String> },
+    /// Move the item `uid` at `from` to `to`.
+    Move {
+        uid: NodeUid,
+        from: Vec<String>,
+        to: Vec<String>,
+    },
+    /// Take the item `uid` at `path` out of the root. Something else the user
+    /// has put there since stays.
+    Remove { uid: NodeUid, path: Vec<String> },
 }
 
 /// What to do with a placeholder on disk that a [`Change::Refresh`] is about.
@@ -319,7 +324,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let through: Vec<NodeUid> = self
             .held_back
             .iter()
-            .filter(|uid| !self.provider.parts().edit_on_its_way(uid))
+            .filter(|uid| !self.provider.parts().on_its_way(uid).edit)
             .cloned()
             .collect();
         for uid in through {
@@ -361,22 +366,36 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
 
     /// `uid` is in Drive's tree, new or changed: read it again.
     fn bound(&mut self, uid: &NodeUid) -> Result<Vec<Change>, RemoteError> {
+        let provider = self.provider.clone();
+        let parts = provider.parts();
+        // Asked on both sides of the read: a change that gets through
+        // meanwhile may not be in what Drive answers.
+        let before = parts.on_its_way(uid);
         let node = self
             .rt
             .block_on(self.drive.get_node(uid))
             .map_err(RemoteError::Drive)?;
-        let node = match node {
+        let mut node = match node {
             Some(node) if !node.trashed => node,
             _ => return Ok(self.unbound(uid)),
         };
-        let provider = self.provider.clone();
-        let parts = provider.parts();
         // Read before the tree takes the node: what the store says of the
         // revision does not change under the tree's lock. The queue first: an
         // upload leaves it only once the store knows its revision.
-        let queued = !node.is_folder() && parts.edit_on_its_way(uid);
-        let sealed_here = parts.sealed_here(uid, &node_revision_id(&node));
+        let ours = before.or(parts.on_its_way(uid));
+        if ours.trash {
+            debug!(%uid, "deleted here; Drive has yet to hear of it");
+            return Ok(Vec::new());
+        }
+        let queued = !node.is_folder() && ours.edit;
+        let sealed_here = parts.sealed_here(&node);
         let mut st = parts.state();
+        if ours.rename
+            && let Some(entry) = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino))
+        {
+            node.name = entry.node.name.clone();
+            node.parent_uid = entry.node.parent_uid.clone();
+        }
         let root = st.by_uid[self.provider.root()];
         let new_parent = node
             .parent_uid
@@ -409,7 +428,8 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             }
             (Some(ino), None) => {
                 if let Some(path) = local_path(&st, root, ino) {
-                    changes.push(Change::Remove { path });
+                    let uid = uid.clone();
+                    changes.push(Change::Remove { uid, path });
                 }
                 st.forget_or_unlink(uid);
             }
@@ -433,6 +453,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                     (Some(from), Some(to)) => {
                         if from != to {
                             changes.push(Change::Move {
+                                uid: uid.clone(),
                                 from,
                                 to: to.clone(),
                             });
@@ -463,7 +484,10 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                             item: placeholder(&node, &name),
                         });
                     }
-                    (Some(from), None) => changes.push(Change::Remove { path: from }),
+                    (Some(path), None) => {
+                        let uid = uid.clone();
+                        changes.push(Change::Remove { uid, path });
+                    }
                     (None, None) => {}
                 }
             }
@@ -481,7 +505,8 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         };
         let path = local_path(&st, root, ino);
         st.forget_or_unlink(uid);
-        path.map(|path| Change::Remove { path })
+        let uid = uid.clone();
+        path.map(|path| Change::Remove { uid, path })
             .into_iter()
             .collect()
     }
@@ -556,7 +581,8 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let mut changes: Vec<Change> = shown
             .iter()
             .filter(|(uid, _)| !there.contains(uid))
-            .map(|(_, before)| Change::Remove {
+            .map(|(uid, before)| Change::Remove {
+                uid: uid.clone(),
                 path: below(&before.name),
             })
             .collect();
@@ -572,6 +598,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             if before.name != item.name {
                 // Renamed in place while the feed was lost.
                 changes.push(Change::Move {
+                    uid: item.identity.uid.clone(),
                     from: below(&before.name),
                     to: at.clone(),
                 });
@@ -607,7 +634,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                 }
             };
             for change in self.compared(&path, &shown, &population.items) {
-                if let Change::Remove { path } = &change {
+                if let Change::Remove { path, .. } = &change {
                     removed.push(path.clone());
                 }
                 changes.push(change);
@@ -629,13 +656,13 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
     ) -> Option<Change> {
         let uid = &item.identity.uid;
         let parts = self.provider.parts();
-        if !item.is_dir && (self.held_back.contains(uid) || parts.edit_on_its_way(uid)) {
+        if !item.is_dir && (self.held_back.contains(uid) || parts.on_its_way(uid).edit) {
             self.held_back.insert(uid.clone());
             return None;
         }
         let dehydrate = !item.is_dir
             && before.identity.revision != item.identity.revision
-            && !parts.sealed_here(uid, &item.identity.revision);
+            && !parts.tree_sealed_here(uid, &item.identity.revision);
         Some(Change::Refresh {
             path,
             identity: item.identity.clone(),
@@ -648,6 +675,8 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use proton_drive_rs::NodeKind;
 
     use super::*;
     use crate::Local;
@@ -689,6 +718,10 @@ mod tests {
         names.iter().map(|n| n.to_string()).collect()
     }
 
+    fn removes(change: &Change, name: &str) -> bool {
+        matches!(change, Change::Remove { path: p, .. } if *p == path(&[name]))
+    }
+
     #[test]
     fn a_file_made_on_drive_becomes_a_placeholder_in_a_listed_folder() {
         let mut r = root();
@@ -725,10 +758,7 @@ mod tests {
         r.f.drive.device().rename("a.txt", "b?.txt");
         let changes = r.poll();
         assert!(
-            changes.contains(&Change::Move {
-                from: path(&["a.txt"]),
-                to: path(&["b？.txt"]),
-            }),
+            changes.iter().any(|c| matches!(c, Change::Move { from, to, .. } if *from == path(&["a.txt"]) && *to == path(&["b？.txt"]))),
             "{changes:?}"
         );
         assert!(
@@ -761,11 +791,10 @@ mod tests {
     fn a_trash_on_drive_removes_and_a_move_out_of_sight_too() {
         let mut r = root();
         r.f.drive.device().trash("a.txt");
-        assert_eq!(
-            r.poll(),
-            [Change::Remove {
-                path: path(&["a.txt"])
-            }]
+        let changes = r.poll();
+        assert!(
+            matches!(&changes[..], [c] if removes(c, "a.txt")),
+            "{changes:?}"
         );
         // Into a folder never listed: it leaves what Windows shows.
         let client = r.f.client.clone();
@@ -774,11 +803,10 @@ mod tests {
         r.f.rt
             .block_on(DriveApi::move_node(&client, &big, &docs))
             .unwrap();
-        assert_eq!(
-            r.poll(),
-            [Change::Remove {
-                path: path(&["big.bin"])
-            }]
+        let changes = r.poll();
+        assert!(
+            matches!(&changes[..], [c] if removes(c, "big.bin")),
+            "{changes:?}"
         );
     }
 
@@ -871,9 +899,7 @@ mod tests {
             "{changes:?}"
         );
         assert!(
-            changes.contains(&Change::Remove {
-                path: path(&["what？.txt"])
-            }),
+            changes.iter().any(|c| removes(c, "what？.txt")),
             "{changes:?}"
         );
     }
@@ -912,13 +938,96 @@ mod tests {
         assert!(matches!(&made[..], [Change::Create { .. }]), "{made:?}");
         assert!(!parts.state().children.contains_key(&ino), "not made up");
         let changes = r.poll();
+        assert!(changes.iter().any(|c| removes(c, "big.bin")), "{changes:?}");
+        assert!(parts.state().children.contains_key(&ino));
+    }
+
+    /// Drive tells of files that were renamed and deleted here before it heard
+    /// of either: the disk is right.
+    #[test]
+    fn what_is_renamed_or_deleted_here_is_not_put_back() {
+        let mut r = root();
+        let host = r.f.drive_host();
+        let local = Local::new(r.f.provider.parts().clone(), host.clone());
+        let top = r.f.provider.root_identity();
+        let listed = r.f.provider.placeholders(r.f.provider.root()).unwrap();
+        let item = |name: &str| {
+            let mut items = listed.items.iter();
+            items.find(|p| p.name == name).unwrap().identity.clone()
+        };
+        r.f.drive.device().write("a.txt", b"changed elsewhere");
+        r.f.drive.device().write("big.bin", b"changed as well");
+        local.rename(&item("a.txt"), &top, "mine.txt").unwrap();
+        local.delete(&item("big.bin")).unwrap();
+        let changes = r.poll();
         assert!(
-            changes.contains(&Change::Remove {
-                path: path(&["big.bin"])
-            }),
+            matches!(
+                &changes[..],
+                [Change::Refresh { path: p, dehydrate: true, .. }] if *p == path(&["mine.txt"])
+            ),
             "{changes:?}"
         );
-        assert!(parts.state().children.contains_key(&ino));
+        let _workers = host.start_drain(1);
+        assert!(host.wait_drained(Duration::from_secs(20)));
+        for change in r.poll() {
+            assert!(
+                matches!(&change, Change::Refresh { path: p, .. } if *p == path(&["mine.txt"])),
+                "{change:?}"
+            );
+        }
+    }
+
+    /// A new file takes the name of one that Drive then says is gone. The
+    /// placeholder still carries its stand-in.
+    #[test]
+    fn a_file_that_took_the_name_of_another_is_another() {
+        let r = root();
+        let host = r.f.drive_host();
+        let parts = r.f.provider.parts();
+        let local = Local::new(parts.clone(), host.clone());
+        let source = r.f.dir.0.join("made");
+        std::fs::write(&source, b"made here").unwrap();
+        let top = r.f.provider.root_identity();
+        let made = local.create_file(&top, "made.txt", &source).unwrap().uid;
+        let gone = r.f.drive.lookup("a.txt").unwrap();
+        assert!(parts.is_another(&made, &gone));
+        {
+            let _workers = host.start_drain(1);
+            assert!(host.wait_drained(Duration::from_secs(20)));
+        }
+        let real = r.f.drive.lookup("made.txt").unwrap();
+        assert_ne!(made, real);
+        assert!(parts.is_another(&made, &gone));
+        assert!(!parts.is_another(&made, &real));
+        assert!(!parts.is_another(&real, &real));
+    }
+
+    /// The host was killed after the upload, before it knew the revision.
+    #[test]
+    fn a_revision_of_the_bytes_sent_from_here_is_ours() {
+        let r = root();
+        r.f.drive.device().write("a.txt", b"sent from here");
+        let uid = r.f.drive.lookup("a.txt").unwrap();
+        let get = DriveApi::get_node(&r.f.client, &uid);
+        let node = r.f.rt.block_on(get).unwrap().unwrap();
+        let parts = r.f.provider.parts();
+        assert!(!parts.sealed_here(&node));
+        let NodeKind::File {
+            content_sha1: Some(sha1),
+            ..
+        } = &node.kind
+        else {
+            panic!("{node:?}");
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        parts
+            .db
+            .note_sent_upload(&uid.to_string(), sha1, now)
+            .unwrap();
+        assert!(parts.sealed_here(&node));
     }
 
     /// A rename on Drive leaves the other items of the folder followed.
@@ -1068,12 +1177,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(
-            changes.contains(&Change::Remove {
-                path: path(&["a.txt"])
-            }),
-            "{changes:?}"
-        );
+        assert!(changes.iter().any(|c| removes(c, "a.txt")), "{changes:?}");
         assert!(
             changes
                 .iter()
