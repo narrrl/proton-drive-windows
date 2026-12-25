@@ -329,7 +329,6 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             .collect();
         for uid in through {
             let changes = self.bound(&uid)?;
-            self.held_back.remove(&uid);
             self.unfinished = Some((None, changes.into()));
             self.finish(apply, applied)?;
         }
@@ -375,6 +374,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             .rt
             .block_on(self.drive.get_node(uid))
             .map_err(RemoteError::Drive)?;
+        let was_held = self.held_back.remove(uid);
         let mut node = match node {
             Some(node) if !node.trashed => node,
             _ => return Ok(self.unbound(uid)),
@@ -385,6 +385,12 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let ours = before.or(parts.on_its_way(uid));
         if ours.trash {
             debug!(%uid, "deleted here; Drive has yet to hear of it");
+            return Ok(Vec::new());
+        }
+        let new = !parts.state().by_uid.contains_key(uid);
+        if new && parts.may_be_made_here(&node) {
+            debug!(%uid, name = node.name, "may be what a create here made; asked again later");
+            self.held_back.insert(node.uid.clone());
             return Ok(Vec::new());
         }
         let queued = !node.is_folder() && ours.edit;
@@ -460,8 +466,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                         }
                         let revision = node_revision_id(&node);
                         // The tree has the revision of a file held back.
-                        let changed =
-                            revision != old_revision || self.held_back.contains(&node.uid);
+                        let changed = revision != old_revision || was_held;
                         let foreign = !node.is_folder() && changed && !sealed_here;
                         if queued {
                             debug!(%uid, "an edit made here is on its way; the file stays");
@@ -975,6 +980,44 @@ mod tests {
                 "{change:?}"
             );
         }
+    }
+
+    /// Drive tells of a file made here before it has answered the create. It
+    /// is not a second one.
+    #[test]
+    fn what_a_create_here_made_is_not_shown_twice() {
+        let mut r = root();
+        let host = r.f.drive_host();
+        let parts = r.f.provider.parts().clone();
+        let local = Local::new(parts.clone(), host.clone());
+        let source = r.f.dir.0.join("made");
+        std::fs::write(&source, b"made here").unwrap();
+        let top = r.f.provider.root_identity();
+        let made = local.create_file(&top, "made.txt", &source).unwrap();
+        let op = parts.db.pending_ops().unwrap().remove(0);
+        let sent = op.created_at;
+        parts
+            .db
+            .note_create_target(op.id, &top.uid.to_string(), "made.txt", sent)
+            .unwrap();
+        r.f.drive.device().write("made.txt", b"made here");
+        // Renamed since, so the name on Drive is free here.
+        local.rename(&made, &top, "renamed.txt").unwrap();
+        assert_eq!(r.poll(), []);
+        assert!(r.remote.holds_back());
+        {
+            let _workers = host.start_drain(1);
+            assert!(host.wait_drained(Duration::from_secs(20)));
+        }
+        for change in r.poll() {
+            assert!(
+                matches!(&change, Change::Refresh { path: p, .. } if *p == path(&["renamed.txt"])),
+                "{change:?}"
+            );
+        }
+        let tree = r.f.drive.tree();
+        assert!(tree.contains_key("renamed.txt"), "{:?}", tree.keys());
+        assert!(!tree.contains_key("made.txt"), "{:?}", tree.keys());
     }
 
     /// A new file takes the name of one that Drive then says is gone. The

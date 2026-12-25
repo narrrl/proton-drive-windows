@@ -9,6 +9,7 @@ use pdfs_core::lockrank::{Rank, Ranked};
 use pdfs_drive::{DriveApi, node_revision_id, parse_uid};
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::{Db, OP_RENAME, OP_REVISION, OP_TRASH, local_lid};
+use pdfs_vfs::ids::is_local_uid;
 use pdfs_vfs::listings::{ListError, Listings, ListingsHost};
 use pdfs_vfs::names::{Listing, Omitted, Platform};
 use pdfs_vfs::reads::{ReadError, ReadState, Reads, ReadsHost};
@@ -123,6 +124,37 @@ impl Parts {
             .flatten()
             .and_then(|real| parse_uid(&real))
             .filter(|real| real != uid)
+    }
+
+    /// Whether Drive's `node`, which the tree does not have, may be one that a
+    /// create made here was sent for and has not been answered yet. The tree
+    /// has it under its stand-in then.
+    pub fn may_be_made_here(&self, node: &Node) -> bool {
+        let Some(parent) = node.parent_uid.as_ref().map(NodeUid::to_string) else {
+            return false;
+        };
+        // The queue first: a create leaves it when its row takes the uid.
+        let sent = self.db.has_create_sent_as(&parent, &node.name, 0);
+        let withdrawn = self.db.queued_trashes_in(&parent);
+        if sent.unwrap_or(true) || withdrawn.is_ok_and(|(names, _)| names.contains(&node.name)) {
+            return true;
+        }
+        let stand_ins: Vec<NodeUid> = {
+            let st = self.state();
+            st.by_uid
+                .keys()
+                .filter(|uid| is_local_uid(uid))
+                .cloned()
+                .collect()
+        };
+        stand_ins
+            .iter()
+            .any(|uid| self.landed(uid).as_ref() == Some(&node.uid))
+    }
+
+    /// Whether the placeholder that carries `on_disk` is `meant`.
+    pub fn is_same(&self, on_disk: &NodeUid, meant: &NodeUid) -> bool {
+        on_disk == meant || self.landed(on_disk).as_ref() == Some(meant)
     }
 
     /// Whether the placeholder that carries `on_disk` is another item than

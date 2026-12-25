@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use pdfs_vfs::listings::ListingsHost;
 use pdfs_vfs::reads::ReadsHost;
+use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::Storage::CloudFilters::*;
@@ -200,6 +201,16 @@ pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> 
         } => {
             let target = at(root, path);
             if std::fs::symlink_metadata(&target).is_err() {
+                // Windows announced a rename and has yet to do it.
+                if parts.on_its_way(&identity.uid).rename {
+                    return Ok(());
+                }
+                // Drive refused the name it has here, and it landed under
+                // another.
+                if let Some(here) = beside(&target, parts, &identity.uid) {
+                    rename(&here, &target)?;
+                    return refresh(&target, identity, *is_dir, *dehydrate);
+                }
                 // Made in the tree but not on disk: the last try stopped
                 // between the two.
                 let Some((name, folder)) = path.split_last() else {
@@ -224,19 +235,7 @@ pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> 
             if clear_the_way(&from, &to)? {
                 return Ok(());
             }
-            // A rename takes a placeholder out of sync, even ours: put back
-            // what it was, or the watch would take it for a local edit.
-            let was_in_sync = matches!(
-                open(&from).map(|handle| placeholder_state(&handle)),
-                Ok(Ok(Some((true, _))))
-            );
-            std::fs::rename(&from, &to)
-                .map_err(|error| format!("moving {} failed: {error}", from.display()))?;
-            if was_in_sync {
-                mark_in_sync(&to)
-                    .map_err(|error| format!("marking {} in sync failed: {error}", to.display()))?;
-            }
-            Ok(())
+            rename(&from, &to)
         }
         Change::Remove { path, .. } => remove(&at(root, path)),
     }
@@ -262,6 +261,32 @@ fn clear_the_way(from: &Path, to: &Path) -> Result<bool, String> {
         "{} is in the way and is not on Drive yet",
         to.display()
     ))
+}
+
+/// Move the item at `from` to `to`, which is free.
+fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    // A rename takes a placeholder out of sync, even ours: put back what it
+    // was, or the watch would take it for a local edit.
+    let was_in_sync = matches!(
+        open(from).map(|handle| placeholder_state(&handle)),
+        Ok(Ok(Some((true, _))))
+    );
+    std::fs::rename(from, to)
+        .map_err(|error| format!("moving {} failed: {error}", from.display()))?;
+    if was_in_sync {
+        mark_in_sync(to)
+            .map_err(|error| format!("marking {} in sync failed: {error}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// The placeholder of `uid` in the folder of `target`, under another name.
+fn beside(target: &Path, parts: &Parts, uid: &NodeUid) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(target.parent()?).ok()?;
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| identity_of(path).is_some_and(|on_disk| parts.is_same(&on_disk.uid, uid)))
 }
 
 /// What the placeholder at `path` stands for.
