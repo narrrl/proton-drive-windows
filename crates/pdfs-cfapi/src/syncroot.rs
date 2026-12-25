@@ -428,7 +428,11 @@ fn transfer_placeholders(info: &CF_CALLBACK_INFO, items: &[Placeholder], status:
     member.Flags = CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
     member.CompletionStatus = status;
     member.PlaceholderTotalCount = creates.len() as i64;
-    member.PlaceholderArray = creates.as_mut_ptr();
+    // Not the dangling pointer of an empty `Vec`: Windows took the answer and
+    // then failed every call into the folder with `ERROR_CLOUD_FILE_INVALID_REQUEST`.
+    if !creates.is_empty() {
+        member.PlaceholderArray = creates.as_mut_ptr();
+    }
     member.PlaceholderCount = creates.len() as u32;
     let member_size = size_of_val(unsafe { &params.Anonymous.TransferPlaceholders });
     params.ParamSize =
