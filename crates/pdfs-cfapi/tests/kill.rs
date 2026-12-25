@@ -19,7 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pdfs_cfapi::follow::{Follow, Gate};
@@ -182,13 +182,23 @@ impl Run {
         if rng.chance(0.5) {
             self.change(rng)?;
         }
-        // The disk is the user's: a kill takes nothing from it.
-        let disk = read(&self.root()).map_err(|e| format!("read the folder: {e}"))?;
+        // The disk is the user's: a kill takes nothing from it, and what was
+        // made here reads without a host. Only that is read. A deleted file
+        // the kill brought back is online-only.
         for (path, content) in &self.model {
-            if disk.get(path) != Some(content) {
+            let at = self.at(path);
+            let disk = match content {
+                None => at.is_dir().then_some(None),
+                Some(_) => match retried(|| std::fs::read(&at)) {
+                    Ok(bytes) => Some(Some(bytes)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(format!("no loss: {path} cannot be read: {e}")),
+                },
+            };
+            if disk.as_ref() != Some(content) {
                 return Err(format!(
                     "no loss: {path} is {} on the disk, and was {}",
-                    shown(disk.get(path)),
+                    shown(disk.as_ref()),
                     shown(Some(content))
                 ));
             }
@@ -471,14 +481,32 @@ fn run(seed: u64) -> Result<(), String> {
 
 #[test]
 fn a_killed_host_loses_nothing() {
+    /// How many runs go on at once. Each mostly waits.
+    const AT_ONCE: usize = 4;
     let seeds = match std::env::var(ONLY_SEED) {
-        Ok(seed) => vec![seed.parse().expect("a seed")],
-        Err(_) => (1..=4).collect::<Vec<u64>>(),
+        Ok(seeds) => match seeds.split_once('-') {
+            Some((first, last)) => first.parse().expect("a seed")..=last.parse().expect("a seed"),
+            None => seeds.parse().map(|seed| seed..=seed).expect("a seed"),
+        },
+        Err(_) => 1..=8,
     };
-    let failed: Vec<String> = seeds
-        .into_iter()
-        .filter_map(|seed| run(seed).err())
-        .collect();
+    let seeds = Mutex::new(seeds);
+    let failed = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..AT_ONCE {
+            scope.spawn(|| {
+                loop {
+                    let Some(seed) = seeds.lock().unwrap().next() else {
+                        return;
+                    };
+                    if let Err(failure) = run(seed) {
+                        failed.lock().unwrap().push(failure);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
