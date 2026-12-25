@@ -18,7 +18,7 @@
 //! placeholder the new identity and keeps the local bytes. Only a revision made
 //! elsewhere dehydrates the file, so its next open reads the new content.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use pdfs_drive::{DriveApi, node_revision_id};
@@ -29,12 +29,12 @@ use pdfs_vfs::reads::ReadsHost;
 use pdfs_vfs::tree::State;
 use proton_drive_rs::proton_sdk::error::ProtonError;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
-use proton_drive_rs::{DriveEvent, DriveEventScopeId};
+use proton_drive_rs::{DriveEvent, DriveEventScopeId, Node};
 use tokio::runtime::Handle;
 use tracing::{debug, warn};
 
 use crate::identity::Identity;
-use crate::provider::{Placeholder, Provider, Shown, placeholder};
+use crate::provider::{Placeholder, Provider, Shown, kids, placeholder};
 
 /// What the sync root has to show for a change on Drive. Paths are the
 /// Windows names below the root, outermost first.
@@ -77,9 +77,15 @@ pub enum RefreshAction {
 
 /// What to do with a placeholder carrying `on_disk` (`None` when it carries
 /// no identity of ours), in sync or not, that has to stand for `identity`.
+/// `held` is how many bytes the file has here, `None` for an online-only one.
+///
+/// Bytes that are kept have the length they have. With another one they are
+/// not that revision's: an edit made here has just been taken for upload, and
+/// the size of the revision before it would cut the file short.
 pub fn refresh_action(
     on_disk: Option<&Identity>,
     in_sync: bool,
+    held: Option<u64>,
     identity: &Identity,
     is_dir: bool,
     dehydrate: bool,
@@ -91,10 +97,12 @@ pub fn refresh_action(
         return RefreshAction::Leave;
     }
     if dehydrate && !is_dir {
-        RefreshAction::UpdateAndDehydrate
-    } else {
-        RefreshAction::Update
+        return RefreshAction::UpdateAndDehydrate;
     }
+    if !is_dir && held.is_some_and(|len| len != identity.size) {
+        return RefreshAction::Leave;
+    }
+    RefreshAction::Update
 }
 
 /// Why a poll stopped.
@@ -124,10 +132,10 @@ impl std::error::Error for RemoteError {}
 /// The Windows name of the child `uid` of folder `parent`, as a listing of
 /// that folder shows it.
 fn local_name(st: &State, parent: u64, uid: &NodeUid) -> Option<String> {
-    let kids = st.children.get(&parent)?;
     let listing = Listing::new(
         Platform::Windows,
-        kids.iter()
+        kids(st, parent)
+            .iter()
             .filter_map(|kid| st.entries.get(kid))
             .filter(|entry| !entry.unlinked)
             .map(|entry| (entry.uid.clone(), entry.node.name.clone())),
@@ -149,9 +157,16 @@ pub(crate) fn local_path(st: &State, root: u64, ino: u64) -> Option<Vec<String>>
     Some(names)
 }
 
-/// Whether the tree has listed folder `ino`, so Windows shows its children.
-fn listed(st: &State, ino: u64) -> bool {
-    st.children.contains_key(&ino)
+/// What a folder of `nodes` shows, by uid.
+fn items(nodes: &[Node]) -> HashMap<NodeUid, Placeholder> {
+    let listing = Listing::new(
+        Platform::Windows,
+        nodes.iter().map(|n| (n.uid.clone(), n.name.clone())),
+    );
+    nodes
+        .iter()
+        .filter_map(|n| Some((n.uid.clone(), placeholder(n, listing.local_name(&n.uid)?))))
+        .collect()
 }
 
 /// The changes of the sync root of one [`Provider`].
@@ -168,6 +183,14 @@ pub struct Remote<H> {
     /// itself unless it was a rebuild. The tree has these changes already, so
     /// reading the event again would find nothing to do.
     unfinished: Option<(Option<DriveEvent>, VecDeque<Change>)>,
+    /// Files with an edit from here on its way when Drive told of them. What
+    /// they stand for is settled once it is through: until then neither is it
+    /// known whose the revision on Drive is, nor are the bytes here that
+    /// revision's.
+    held_back: HashSet<NodeUid>,
+    /// The folders Windows shows the children of. The tree may have dropped
+    /// the listing of one since ([`kids`]).
+    listed: HashSet<NodeUid>,
 }
 
 impl<H: ReadsHost + ListingsHost> Remote<H> {
@@ -201,12 +224,20 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             changes,
             stale,
             unfinished: None,
+            held_back: HashSet::new(),
+            listed: HashSet::new(),
         })
     }
 
     /// The provider whose root this follows.
     pub fn provider(&self) -> &Arc<Provider<H>> {
         &self.provider
+    }
+
+    /// Whether a file still waits for an edit from here to get through before
+    /// it shows what Drive has.
+    pub fn holds_back(&self) -> bool {
+        !self.held_back.is_empty()
     }
 
     /// Read what changed on Drive since the last poll, and hand what the
@@ -281,10 +312,27 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             self.unfinished = Some((None, changes.into()));
             return self.finish(apply, applied);
         }
+        for changes in self.relist_dropped() {
+            self.unfinished = Some((None, changes.into()));
+            self.finish(apply, applied)?;
+        }
+        let through: Vec<NodeUid> = self
+            .held_back
+            .iter()
+            .filter(|uid| !self.provider.parts().edit_on_its_way(uid))
+            .cloned()
+            .collect();
+        for uid in through {
+            let changes = self.bound(&uid)?;
+            self.held_back.remove(&uid);
+            self.unfinished = Some((None, changes.into()));
+            self.finish(apply, applied)?;
+        }
         let events = self
             .rt
             .block_on(self.changes.poll())
             .map_err(RemoteError::Drive)?;
+        self.note_listed();
         for event in events {
             if self.changes.is_repeat(&event) {
                 continue;
@@ -311,25 +359,8 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         Ok(())
     }
 
-    /// Whether `uid` now has `revision` because this machine sealed it.
-    fn sealed_here(&self, uid: &NodeUid, revision: &Option<String>) -> bool {
-        let Some(revision) = revision else {
-            return false;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        self.provider
-            .parts()
-            .db
-            .own_sealed_rev(&uid.to_string(), now)
-            .ok()
-            .flatten()
-            .is_some_and(|own| own == *revision)
-    }
-
     /// `uid` is in Drive's tree, new or changed: read it again.
-    fn bound(&self, uid: &NodeUid) -> Result<Vec<Change>, RemoteError> {
+    fn bound(&mut self, uid: &NodeUid) -> Result<Vec<Change>, RemoteError> {
         let node = self
             .rt
             .block_on(self.drive.get_node(uid))
@@ -338,25 +369,32 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             Some(node) if !node.trashed => node,
             _ => return Ok(self.unbound(uid)),
         };
+        let provider = self.provider.clone();
+        let parts = provider.parts();
         // Read before the tree takes the node: what the store says of the
-        // revision does not change under the tree's lock.
-        let sealed_here = self.sealed_here(uid, &node_revision_id(&node));
-        let parts = self.provider.parts();
+        // revision does not change under the tree's lock. The queue first: an
+        // upload leaves it only once the store knows its revision.
+        let queued = !node.is_folder() && parts.edit_on_its_way(uid);
+        let sealed_here = parts.sealed_here(uid, &node_revision_id(&node));
         let mut st = parts.state();
         let root = st.by_uid[self.provider.root()];
         let new_parent = node
             .parent_uid
             .as_ref()
             .and_then(|parent| st.by_uid.get(parent).copied())
-            .filter(|&parent| listed(&st, parent));
+            .filter(|parent| {
+                st.children.contains_key(parent)
+                    || (st.entries.get(parent)).is_some_and(|e| self.listed.contains(&e.uid))
+            });
         let old = st.by_uid.get(uid).copied();
         let mut changes = Vec::new();
         match (old, new_parent) {
             (None, None) => {}
             (None, Some(parent)) => {
                 let ino = st.intern(parent, node.clone());
-                let kids = st.children.entry(parent).or_default();
-                if !kids.contains(&ino) {
+                if let Some(kids) = st.children.get_mut(&parent)
+                    && !kids.contains(&ino)
+                {
                     kids.push(ino);
                 }
                 if let (Some(folder), Some(name)) = (
@@ -385,11 +423,9 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                 let old_name = entry.node.name.clone();
                 if old_parent != parent || old_name != node.name {
                     let parent_uid = node.parent_uid.clone().expect("a parent in the tree");
-                    st.relocate(ino, old_parent, parent, &parent_uid, &node.name);
-                    let kids = st.children.entry(parent).or_default();
-                    if !kids.contains(&ino) {
-                        kids.push(ino);
-                    }
+                    // Not `relocate`, which drops the listings of both
+                    // folders for a listing that Windows does not ask for.
+                    st.rename_in_place(ino, parent, &parent_uid, &node.name);
                 }
                 st.intern(parent, node.clone());
                 let to = local_path(&st, root, ino);
@@ -402,7 +438,15 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                             });
                         }
                         let revision = node_revision_id(&node);
-                        let foreign = !node.is_folder() && revision != old_revision && !sealed_here;
+                        // The tree has the revision of a file held back.
+                        let changed =
+                            revision != old_revision || self.held_back.contains(&node.uid);
+                        let foreign = !node.is_folder() && changed && !sealed_here;
+                        if queued {
+                            debug!(%uid, "an edit made here is on its way; the file stays");
+                            self.held_back.insert(node.uid.clone());
+                            return Ok(changes);
+                        }
                         let name = to.last().cloned().unwrap_or_default();
                         changes.push(Change::Refresh {
                             path: to,
@@ -442,6 +486,101 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             .collect()
     }
 
+    /// Take note of the folders the tree has listed, which Windows shows.
+    fn note_listed(&mut self) {
+        let provider = self.provider.clone();
+        let st = provider.parts().state();
+        self.listed.retain(|uid| st.by_uid.contains_key(uid));
+        let now = st.children.keys().filter_map(|ino| st.entries.get(ino));
+        self.listed.extend(now.map(|entry| entry.uid.clone()));
+    }
+
+    /// List the folders again whose listing the tree dropped, and say what
+    /// Windows has to show for each. One that cannot be listed now is tried at
+    /// the next poll.
+    fn relist_dropped(&mut self) -> Vec<Vec<Change>> {
+        self.note_listed();
+        let provider = self.provider.clone();
+        let mut all = Vec::new();
+        for folder in self.listed.clone() {
+            let (path, shown) = {
+                let st = provider.parts().state();
+                let Some(&ino) = st.by_uid.get(&folder) else {
+                    continue;
+                };
+                if st.children.contains_key(&ino) {
+                    continue;
+                }
+                let Some(path) = local_path(&st, st.by_uid[provider.root()], ino) else {
+                    continue;
+                };
+                let nodes: Vec<Node> = kids(&st, ino)
+                    .iter()
+                    .filter_map(|kid| st.entries.get(kid))
+                    .map(|entry| entry.node.clone())
+                    .collect();
+                (path, items(&nodes))
+            };
+            debug!(%folder, "a folder whose listing was dropped is listed again");
+            match provider.placeholders(&folder) {
+                Ok(now) => {
+                    let mut changes = self.compared(&path, &shown, &now.items);
+                    // What the tree had is what Windows shows.
+                    changes.retain(|change| match change {
+                        Change::Refresh { identity, .. } => shown
+                            .get(&identity.uid)
+                            .is_none_or(|before| before.identity != *identity),
+                        _ => true,
+                    });
+                    all.push(changes);
+                }
+                Err(error) => debug!(%folder, ?error, "a folder cannot be listed again yet"),
+            }
+        }
+        all
+    }
+
+    /// What folder `path` has to show so that what it `shown` becomes `now`.
+    fn compared(
+        &mut self,
+        path: &[String],
+        shown: &HashMap<NodeUid, Placeholder>,
+        now: &[Placeholder],
+    ) -> Vec<Change> {
+        let below = |name: &str| {
+            let mut at = path.to_vec();
+            at.push(name.to_owned());
+            at
+        };
+        let there: HashSet<&NodeUid> = now.iter().map(|item| &item.identity.uid).collect();
+        let mut changes: Vec<Change> = shown
+            .iter()
+            .filter(|(uid, _)| !there.contains(uid))
+            .map(|(_, before)| Change::Remove {
+                path: below(&before.name),
+            })
+            .collect();
+        for item in now {
+            let at = below(&item.name);
+            let Some(before) = shown.get(&item.identity.uid) else {
+                changes.push(Change::Create {
+                    folder: path.to_vec(),
+                    item: item.clone(),
+                });
+                continue;
+            };
+            if before.name != item.name {
+                // Renamed in place while the feed was lost.
+                changes.push(Change::Move {
+                    from: below(&before.name),
+                    to: at.clone(),
+                });
+            }
+            changes.extend(self.refreshed(before, item, at));
+        }
+        changes
+    }
+
     /// Changes went by unseen: list every folder Windows shows again, and
     /// compare. A move between folders shows as a removal and a creation.
     fn rebuild(&mut self) -> Result<Vec<Change>, RemoteError> {
@@ -467,39 +606,11 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
                     return Err(RemoteError::Apply(format!("relisting {folder} failed")));
                 }
             };
-            let now: HashMap<&NodeUid, &Placeholder> = population
-                .items
-                .iter()
-                .map(|item| (&item.identity.uid, item))
-                .collect();
-            for (uid, before) in &shown {
-                if !now.contains_key(uid) {
-                    let mut gone = path.clone();
-                    gone.push(before.name.clone());
-                    removed.push(gone.clone());
-                    changes.push(Change::Remove { path: gone });
+            for change in self.compared(&path, &shown, &population.items) {
+                if let Change::Remove { path } = &change {
+                    removed.push(path.clone());
                 }
-            }
-            for item in &population.items {
-                let mut at = path.clone();
-                at.push(item.name.clone());
-                match shown.get(&item.identity.uid) {
-                    None => changes.push(Change::Create {
-                        folder: path.clone(),
-                        item: item.clone(),
-                    }),
-                    Some(before) if before.name != item.name => {
-                        // Renamed in place while the feed was lost.
-                        let mut from = path.clone();
-                        from.push(before.name.clone());
-                        changes.push(Change::Move {
-                            from,
-                            to: at.clone(),
-                        });
-                        changes.push(self.refreshed(before, item, at));
-                    }
-                    Some(before) => changes.push(self.refreshed(before, item, at)),
-                }
+                changes.push(change);
             }
         }
         if let Some(head) = head {
@@ -509,17 +620,28 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
     }
 
     /// The refresh of a placeholder that showed `before` and shows `item`
-    /// now, at `path`.
-    fn refreshed(&self, before: &Placeholder, item: &Placeholder, path: Vec<String>) -> Change {
+    /// now, at `path`. None yet for a file whose edit is on its way.
+    fn refreshed(
+        &mut self,
+        before: &Placeholder,
+        item: &Placeholder,
+        path: Vec<String>,
+    ) -> Option<Change> {
+        let uid = &item.identity.uid;
+        let parts = self.provider.parts();
+        if !item.is_dir && (self.held_back.contains(uid) || parts.edit_on_its_way(uid)) {
+            self.held_back.insert(uid.clone());
+            return None;
+        }
         let dehydrate = !item.is_dir
             && before.identity.revision != item.identity.revision
-            && !self.sealed_here(&item.identity.uid, &item.identity.revision);
-        Change::Refresh {
+            && !parts.sealed_here(uid, &item.identity.revision);
+        Some(Change::Refresh {
             path,
             identity: item.identity.clone(),
             is_dir: item.is_dir,
             dehydrate,
-        }
+        })
     }
 }
 
@@ -657,6 +779,162 @@ mod tests {
             [Change::Remove {
                 path: path(&["big.bin"])
             }]
+        );
+    }
+
+    /// Drive tells of the first save while the second waits to be sent. The
+    /// file on disk has the second one's bytes: it must neither lose them nor
+    /// take the first one's size.
+    #[test]
+    fn a_file_whose_edit_is_on_its_way_is_left_alone_until_it_is_through() {
+        let mut r = root();
+        let host = r.f.drive_host();
+        let local = Local::new(r.f.provider.parts().clone(), host.clone());
+        let listed = r.f.provider.placeholders(r.f.provider.root()).unwrap();
+        let a = listed.items.into_iter().find(|p| p.name == "a.txt");
+        let a = a.unwrap().identity;
+        let edited = r.f.dir.0.join("edited");
+        let save = |content: &[u8]| {
+            std::fs::write(&edited, content).unwrap();
+            local.commit(&a, &edited).unwrap();
+        };
+        let send = || {
+            let _workers = host.start_drain(1);
+            assert!(host.wait_drained(Duration::from_secs(20)));
+        };
+        save(b"first");
+        send();
+        save(b"the second save");
+        assert_eq!(r.poll(), []);
+        assert!(r.remote.holds_back());
+
+        send();
+        let changes = r.poll();
+        assert!(!changes.is_empty());
+        for change in changes {
+            assert!(
+                matches!(
+                    &change,
+                    Change::Refresh { path: p, identity, dehydrate: false, .. }
+                        if *p == path(&["a.txt"]) && identity.size == 15
+                ),
+                "{change:?}"
+            );
+        }
+        assert!(!r.remote.holds_back());
+    }
+
+    /// Another machine's revision is still shown once an edit from here, now a
+    /// conflict copy, is through.
+    #[test]
+    fn a_revision_from_elsewhere_is_shown_after_the_edit_it_met() {
+        let mut r = root();
+        let host = r.f.drive_host();
+        let local = Local::new(r.f.provider.parts().clone(), host.clone());
+        let listed = r.f.provider.placeholders(r.f.provider.root()).unwrap();
+        let a = listed.items.into_iter().find(|p| p.name == "a.txt");
+        let edited = r.f.dir.0.join("edited");
+        std::fs::write(&edited, b"edited here").unwrap();
+        local.commit(&a.unwrap().identity, &edited).unwrap();
+        r.f.drive.device().write("a.txt", b"changed elsewhere");
+        assert_eq!(r.poll(), []);
+        {
+            let _workers = host.start_drain(1);
+            assert!(host.wait_drained(Duration::from_secs(20)));
+        }
+        let changes = r.poll();
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::Refresh { path: p, identity, dehydrate: true, .. }
+                    if *p == path(&["a.txt"]) && identity.size == 17
+            )),
+            "{changes:?}"
+        );
+        // The conflict copy is new to the tree, whose listing of the folder
+        // went with it. Windows does not ask for another one.
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::Create { item, .. } if item.name.contains("sync-conflict")
+            )),
+            "{changes:?}"
+        );
+        r.f.drive.device().write("big.bin", b"changed too");
+        r.f.drive.device().trash("what?.txt");
+        let changes = r.poll();
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::Refresh { path: p, dehydrate: true, .. } if *p == path(&["big.bin"])
+            )),
+            "{changes:?}"
+        );
+        assert!(
+            changes.contains(&Change::Remove {
+                path: path(&["what？.txt"])
+            }),
+            "{changes:?}"
+        );
+    }
+
+    /// What Drive tells while the listing is dropped and cannot be had anew is
+    /// about the folder Windows still shows.
+    #[test]
+    fn a_folder_whose_listing_was_dropped_still_follows_drive() {
+        let mut r = root();
+        assert_eq!(r.poll(), []);
+        let parts = r.f.provider.parts().clone();
+        r.f.drive.device().write("a.txt", b"changed elsewhere");
+        r.f.drive.device().trash("big.bin");
+        r.f.drive.device().write("new.txt", b"new");
+        let top = r.f.provider.root().clone();
+        let ino = parts.state().by_uid[&top];
+        parts.state().invalidate_listing(ino);
+        let by_name = |uid: &str| r.f.drive.lookup(uid).unwrap();
+        let (a, new) = (by_name("a.txt"), by_name("new.txt"));
+        let events = r.f.rt.block_on(r.remote.changes.poll()).unwrap();
+        for event in &events {
+            r.f.rt.block_on(r.remote.changes.converge(event)).unwrap();
+        }
+        let changed = r.remote.bound(&a).unwrap();
+        assert!(
+            matches!(
+                &changed[..],
+                [Change::Refresh {
+                    dehydrate: true,
+                    ..
+                }]
+            ),
+            "{changed:?}"
+        );
+        let made = r.remote.bound(&new).unwrap();
+        assert!(matches!(&made[..], [Change::Create { .. }]), "{made:?}");
+        assert!(!parts.state().children.contains_key(&ino), "not made up");
+        let changes = r.poll();
+        assert!(
+            changes.contains(&Change::Remove {
+                path: path(&["big.bin"])
+            }),
+            "{changes:?}"
+        );
+        assert!(parts.state().children.contains_key(&ino));
+    }
+
+    /// A rename on Drive leaves the other items of the folder followed.
+    #[test]
+    fn a_change_beside_a_renamed_file_is_shown() {
+        let mut r = root();
+        r.f.drive.device().rename("a.txt", "c.txt");
+        r.poll();
+        r.f.drive.device().write("big.bin", b"changed after");
+        let changes = r.poll();
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                Change::Refresh { path: p, dehydrate: true, .. } if *p == path(&["big.bin"])
+            )),
+            "{changes:?}"
         );
     }
 
@@ -819,23 +1097,33 @@ mod tests {
         };
         let (old, new) = (identity("r1"), identity("r2"));
         assert_eq!(
-            refresh_action(Some(&new), false, &new, false, true),
+            refresh_action(Some(&new), false, Some(new.size), &new, false, true),
             RefreshAction::Nothing
         );
         assert_eq!(
-            refresh_action(Some(&old), false, &new, false, true),
+            refresh_action(Some(&old), false, Some(old.size), &new, false, true),
             RefreshAction::Leave
         );
         assert_eq!(
-            refresh_action(Some(&old), true, &new, false, true),
+            refresh_action(Some(&old), true, Some(old.size), &new, false, true),
             RefreshAction::UpdateAndDehydrate
         );
         assert_eq!(
-            refresh_action(Some(&old), true, &new, false, false),
+            refresh_action(Some(&old), true, Some(new.size), &new, false, false),
             RefreshAction::Update
         );
         assert_eq!(
-            refresh_action(None, false, &new, true, true),
+            refresh_action(Some(&old), true, None, &new, false, false),
+            RefreshAction::Update,
+            "an online-only file has no bytes to cut"
+        );
+        assert_eq!(
+            refresh_action(Some(&old), true, Some(new.size + 9), &new, false, false),
+            RefreshAction::Leave,
+            "the bytes here are newer than what Drive tells of"
+        );
+        assert_eq!(
+            refresh_action(None, false, None, &new, true, true),
             RefreshAction::Update,
             "a folder holds no bytes"
         );

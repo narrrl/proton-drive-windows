@@ -27,12 +27,12 @@ use windows::Win32::Storage::CloudFilters::*;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::Identity;
-use crate::pinning::{Pins, Populate};
+use crate::pinning::{Pins, Populate, state};
 use crate::provider::Placeholder;
 use crate::remote::{Change, RefreshAction, Remote, refresh_action};
 use crate::scan::{self, Behind};
 use crate::syncroot::{create_info, fs_metadata, wide};
-use crate::watch::{open, placeholder_state};
+use crate::watch::{Owned, open, placeholder_state};
 
 /// What the follower waits for.
 #[derive(Clone)]
@@ -105,9 +105,12 @@ impl Follow {
                             keep_pinned(&root, &pins, change);
                             Ok(())
                         });
-                        if applied.is_ok() && showing {
-                            match scan::set_showing(&db, false) {
-                                Ok(()) => showing = false,
+                        // A file held back is behind too, should the host end
+                        // before its edit is through.
+                        let behind = remote.holds_back() || (applied.is_err() && showing);
+                        if behind != showing {
+                            match scan::set_showing(&db, behind) {
+                                Ok(()) => showing = behind,
                                 Err(error) => warn!(%error, "the store took no note"),
                             }
                         }
@@ -284,7 +287,14 @@ fn refresh(path: &Path, identity: &Identity, is_dir: bool, dehydrate: bool) -> R
         }
         Err(error) => return Err(format!("reading {} failed: {error}", path.display())),
     };
-    let action = refresh_action(on_disk.as_ref(), in_sync, identity, is_dir, dehydrate);
+    let action = refresh_action(
+        on_disk.as_ref(),
+        in_sync,
+        held(&handle, path),
+        identity,
+        is_dir,
+        dehydrate,
+    );
     debug!(path = %path.display(), ?action, "refreshing a placeholder");
     let flags = match action {
         RefreshAction::Nothing => return Ok(()),
@@ -297,6 +307,13 @@ fn refresh(path: &Path, identity: &Identity, is_dir: bool, dehydrate: bool) -> R
     };
     update(handle.0, identity, is_dir, flags)
         .map_err(|error| format!("updating {} failed: {error}", path.display()))
+}
+
+/// How many bytes the open file has here, `None` for an online-only one.
+fn held(handle: &Owned, path: &Path) -> Option<u64> {
+    let len = std::fs::symlink_metadata(path).ok()?.len();
+    let online_only = matches!(state(handle), Ok(Some(state)) if state.on_disk == 0);
+    (len == 0 || !online_only).then_some(len)
 }
 
 fn update(

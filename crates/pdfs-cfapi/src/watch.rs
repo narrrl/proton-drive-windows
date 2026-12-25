@@ -136,6 +136,14 @@ fn peek(path: &Path) -> windows::core::Result<Owned> {
     Ok(Owned(handle))
 }
 
+/// Whether the item at `path` is no placeholder.
+pub(crate) fn is_plain(path: &Path) -> bool {
+    matches!(
+        peek(path).and_then(|handle| placeholder_state(&handle)),
+        Ok(None)
+    )
+}
+
 /// The placeholder state of the open item: `None` for an item that is no
 /// placeholder. The identity is `None` for one this provider did not write.
 pub(crate) fn placeholder_state(
@@ -504,6 +512,9 @@ impl<L: ChangeHost> Settler<L> {
                         }
                     }
                     Step::Show(change) => {
+                        let Some(change) = self.local.to_show(change) else {
+                            continue;
+                        };
                         // Trashed or moved since the tree was read.
                         if let Change::Create { folder, item } = &change
                             && !self

@@ -639,7 +639,13 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
                     let mut names =
                         below_root(&context.root, &target).ok_or(LocalError::Unknown)?;
                     let name = names.pop().ok_or(LocalError::Unknown)?;
-                    let to = context.local.folder_at(&names)?;
+                    // A folder made a moment ago is no placeholder yet, and
+                    // the user moves things into it already.
+                    let to = context.local.folder_made_at(&names, |folder| {
+                        let root = std::path::PathBuf::from(&context.root);
+                        let path = folder.iter().fold(root, |path, name| path.join(name));
+                        path.is_dir() && crate::watch::is_plain(&path)
+                    })?;
                     context.local.rename(&id, &to, &name)
                 })),
             )

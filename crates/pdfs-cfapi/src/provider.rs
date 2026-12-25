@@ -8,7 +8,7 @@ use std::time::Duration;
 use pdfs_core::lockrank::{Rank, Ranked};
 use pdfs_drive::{DriveApi, node_revision_id};
 use pdfs_store::cache::ContentCache;
-use pdfs_store::db::Db;
+use pdfs_store::db::{Db, OP_REVISION};
 use pdfs_vfs::listings::{ListError, Listings, ListingsHost};
 use pdfs_vfs::names::{Listing, Omitted, Platform};
 use pdfs_vfs::reads::{ReadError, ReadState, Reads, ReadsHost};
@@ -68,6 +68,33 @@ impl Parts {
     /// guard drops.
     pub fn state(&self) -> StateGuard<'_> {
         StateGuard::new(self.tree.lock(), &self.db)
+    }
+
+    /// Whether an edit of `uid` made here is not through to Drive yet. Until it
+    /// is, the store may not know the revision it makes.
+    pub fn edit_on_its_way(&self, uid: &NodeUid) -> bool {
+        self.writes.is_queued(uid)
+            // The store also knows those an earlier run queued. If it cannot
+            // say, the file is left alone for now.
+            || self
+                .db
+                .has_pending_op(&uid.to_string(), OP_REVISION)
+                .unwrap_or(true)
+    }
+
+    /// Whether `uid` now has `revision` because this machine sealed it.
+    pub fn sealed_here(&self, uid: &NodeUid, revision: &Option<String>) -> bool {
+        let Some(revision) = revision else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        self.db
+            .own_sealed_rev(&uid.to_string(), now)
+            .ok()
+            .flatten()
+            .is_some_and(|own| own == *revision)
     }
 }
 
@@ -293,6 +320,26 @@ impl Provider<StandaloneHost> {
         let reads = Reads::new(ReadState::default(), drive, cache, writes, rt, host);
         Provider::new(root, parts, listings, reads)
     }
+}
+
+/// The items of `folder`, also while the tree has no listing of it.
+///
+/// The shared services drop a folder's listing when Drive has something in it
+/// that they do not know, such as a conflict copy, and count on the next look
+/// into the folder to list it again. Windows lists a folder once and never
+/// asks again, so what is on disk is still what the tree knew.
+/// [`crate::Remote`] lists it at the next poll.
+pub(crate) fn kids(st: &State, folder: u64) -> Vec<u64> {
+    if let Some(kids) = st.children.get(&folder) {
+        return kids.to_vec();
+    }
+    st.entries
+        .iter()
+        .filter(|(kid, entry)| {
+            entry.parent == folder && **kid != folder && !entry.unlinked && !entry.node.trashed
+        })
+        .map(|(kid, _)| *kid)
+        .collect()
 }
 
 pub(crate) fn placeholder(node: &Node, local: &str) -> Placeholder {

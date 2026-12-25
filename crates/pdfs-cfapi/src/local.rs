@@ -34,7 +34,8 @@ use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::debug;
 
 use crate::identity::Identity;
-use crate::provider::Parts;
+use crate::provider::{Parts, kids};
+use crate::remote::Change;
 
 /// How long the disk may take to show a rename after Windows announced it.
 /// Shorter than a scan waits before it starts over, so a rename that never
@@ -254,6 +255,32 @@ where
             .is_some_and(|e| e.parent == *folder && !e.unlinked)
     }
 
+    /// `change` as it is to be shown now, for one planned from the tree
+    /// alone. A file whose edit is on its way to Drive is left as it is, and
+    /// one whose revision was made here keeps its bytes.
+    pub fn to_show(&self, change: Change) -> Option<Change> {
+        match change {
+            Change::Refresh {
+                path,
+                identity,
+                is_dir: false,
+                dehydrate: true,
+            } => {
+                if self.parts.edit_on_its_way(&identity.uid) {
+                    return None;
+                }
+                let dehydrate = !self.parts.sealed_here(&identity.uid, &identity.revision);
+                Some(Change::Refresh {
+                    path,
+                    identity,
+                    is_dir: false,
+                    dehydrate,
+                })
+            }
+            change => Some(change),
+        }
+    }
+
     /// The store behind the tree.
     pub fn db(&self) -> &pdfs_store::db::Db {
         &self.parts.db
@@ -286,12 +313,8 @@ where
         let mut ino = *st.roots.iter().next().ok_or(LocalError::Unknown)?;
         for name in names {
             let wanted = name.to_lowercase();
-            ino = st
-                .children
-                .get(&ino)
+            ino = kids(&st, ino)
                 .into_iter()
-                .flatten()
-                .copied()
                 .find(|kid| {
                     st.entries.get(kid).is_some_and(|e| {
                         !e.unlinked
@@ -305,6 +328,31 @@ where
         }
         let node = &st.entries.get(&ino).ok_or(LocalError::Unknown)?.node;
         Ok(identity_of(node))
+    }
+
+    /// [`Local::folder_at`], for a folder Drive may not have been told of yet.
+    /// `is_new` says of the names of a folder whether it is on disk and no
+    /// placeholder, so made here a moment ago: it is told to Drive now.
+    pub fn folder_made_at(
+        &self,
+        names: &[String],
+        is_new: impl Fn(&[String]) -> bool,
+    ) -> Result<Identity, LocalError<E>> {
+        let mut folder = self.folder_at(&[])?;
+        for depth in 1..=names.len() {
+            let path = &names[..depth];
+            folder = match self.folder_at(path) {
+                Err(LocalError::Unknown) if is_new(path) => {
+                    match self.create_folder(&folder, &names[depth - 1]) {
+                        // The watch came to it at the same time.
+                        Err(_) => self.folder_at(path)?,
+                        made => made?,
+                    }
+                }
+                known => known?,
+            };
+        }
+        Ok(folder)
     }
 
     /// The placeholder `id` is being deleted: trash its node. A folder must
@@ -396,7 +444,7 @@ where
     fn named(&self, parent: u64, local_name: &str, is_dir: bool) -> Option<u64> {
         let wanted = local_name.to_lowercase();
         let st = self.parts.state();
-        st.children.get(&parent)?.iter().copied().find(|kid| {
+        kids(&st, parent).into_iter().find(|kid| {
             st.entries.get(kid).is_some_and(|e| {
                 !e.unlinked
                     && e.node.is_folder() == is_dir
@@ -638,6 +686,29 @@ mod tests {
         }
         assert_eq!(
             r.drained().get("docs/really?.txt").cloned(),
+            file_with(b"alpha")
+        );
+    }
+
+    /// Someone makes a folder and moves a file into it at once, before the
+    /// watch has told Drive of the folder.
+    #[test]
+    fn a_file_moves_into_a_folder_made_a_moment_ago() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        let names = ["new".to_string(), "inner".to_string()];
+        assert!(matches!(
+            r.local.folder_made_at(&names, |_| false),
+            Err(LocalError::Unknown)
+        ));
+        let inner = r.local.folder_made_at(&names, |_| true).unwrap();
+        r.local.rename(&a, &inner, "a.txt").unwrap();
+        // The watch comes to the folders later, and makes no second ones.
+        let new = r.local.create_folder(&top, "new").unwrap();
+        assert_eq!(r.local.create_folder(&new, "inner").unwrap().uid, inner.uid);
+        assert_eq!(
+            r.drained().get("new/inner/a.txt").cloned(),
             file_with(b"alpha")
         );
     }
