@@ -503,7 +503,7 @@ fn die() -> ! {
 /// does.
 fn serve(dir: &Path) -> ! {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
+        .with_env_filter("info,pdfs_cfapi=debug")
         .with_ansi(false)
         .with_writer(io::stderr)
         .try_init();

@@ -317,6 +317,44 @@ fn a_new_file_and_a_new_folder_with_a_file_land_on_drive() {
     });
 }
 
+/// A new account has nothing on Drive. The folder still opens, and takes files.
+#[test]
+fn an_empty_drive_lists_and_takes_a_file() {
+    let f = Fixture::empty();
+    let root = root(&f);
+    lists_nothing(&root.path);
+    overwrite(&root.path.join("first.txt"), "first");
+    eventually("the first file lands", || {
+        on_drive(&f, "first.txt", b"first")
+    });
+}
+
+/// A folder with nothing in it opens, and takes files.
+#[test]
+fn an_empty_folder_from_drive_lists_and_takes_a_file() {
+    let f = Fixture::new();
+    f.drive.device().mkdir("new folder");
+    let root = root(&f);
+    list(&root.path);
+    let folder = root.path.join("new folder");
+    lists_nothing(&folder);
+    overwrite(&folder.join("first.txt"), "first");
+    eventually("the first file lands", || {
+        on_drive(&f, "new folder/first.txt", b"first")
+    });
+}
+
+/// Nobody has listed the folder when a program saves into it.
+#[test]
+fn a_file_saved_before_the_folder_was_ever_listed_lands() {
+    let f = Fixture::new();
+    let root = root(&f);
+    overwrite(&root.path.join("first.txt"), "first");
+    eventually("the first file lands", || {
+        on_drive(&f, "first.txt", b"first")
+    });
+}
+
 #[test]
 fn an_edit_of_a_hydrated_file_lands_on_drive() {
     let f = Fixture::new();
@@ -608,6 +646,14 @@ fn powershell(file: &Path, script: &str) {
         .status()
         .unwrap();
     assert!(status.success(), "powershell {script}: {status}");
+}
+
+/// List `folder` from another process, which must find it empty.
+fn lists_nothing(folder: &Path) {
+    powershell(
+        folder,
+        "if ([IO.Directory]::GetFileSystemEntries($p).Count -ne 0) { exit 3 }",
+    );
 }
 
 /// Write `content` over the start of `file`, which stays the same file, as a
