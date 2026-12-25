@@ -1,6 +1,6 @@
 # Roadmap
 
-What is left for the Windows client, as of 2026-12-24. What works today is in the
+What is left for the Windows client, as of 2026-12-25. What works today is in the
 [changelog](CHANGELOG.md). The steps that led here are in the Linux repository's
 [Windows plan](https://github.com/narrrl/proton-drive-linux/blob/main/docs/WINDOWS.md). Nothing here
 has a date.
@@ -13,7 +13,6 @@ has a date.
 
 | Item | State | Notes |
 |---|---|---|
-| Move to the shared crates of a Linux release | Waiting for its tag | The pinned commit is on the `main` of the Linux client and has every fix up to B368. Its next release is 4.5.0. Set the four `rev`s in `Cargo.toml` to that tag's commit |
 | Test on a real PC with a real account | Not done | See the list below. CI covers everything else against a simulated Drive |
 | Is a rename durable when it returns? | Open | NTFS journals it, but nobody has checked a power loss. `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` is the alternative |
 | Code signing | Needs a certificate | Without one, SmartScreen warns at the first start. The release workflow has no signing step yet |
