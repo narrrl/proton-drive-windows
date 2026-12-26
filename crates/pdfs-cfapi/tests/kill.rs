@@ -15,7 +15,7 @@
 #![cfg(windows)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -254,8 +254,9 @@ impl Run {
             0..40 => {
                 let path = free(self, rng, &FILES);
                 let bytes: Vec<u8> = content(rng);
-                let done = retried(|| std::fs::write(self.at(&path), &bytes));
-                if !self.done(format!("write {path} ({} bytes)", bytes.len()), done)? {
+                let at = self.at(&path);
+                let what = format!("write {path} ({} bytes)", bytes.len());
+                if !self.attempt(what, || std::fs::write(&at, &bytes))? {
                     return Ok(());
                 }
                 self.model.insert(path, Some(bytes));
@@ -265,9 +266,13 @@ impl Run {
                     return Ok(());
                 };
                 let more: Vec<u8> = content(rng);
-                let done = retried(|| OpenOptions::new().append(true).open(self.at(&path)))
-                    .and_then(|mut file: File| file.write_all(&more));
-                if !self.done(format!("append {} bytes to {path}", more.len()), done)? {
+                let at = self.at(&path);
+                let what = format!("append {} bytes to {path}", more.len());
+                let add = || {
+                    let mut file = OpenOptions::new().append(true).open(&at)?;
+                    file.write_all(&more)
+                };
+                if !self.attempt(what, add)? {
                     return Ok(());
                 }
                 if let Some(Some(bytes)) = self.model.get_mut(&path) {
@@ -282,8 +287,9 @@ impl Run {
                 if from == to {
                     return Ok(());
                 }
-                let done = retried(|| std::fs::rename(self.at(&from), self.at(&to)));
-                if !self.done(format!("rename {from} to {to}"), done)? {
+                let (old, new) = (self.at(&from), self.at(&to));
+                let what = format!("rename {from} to {to}");
+                if !self.attempt(what, || std::fs::rename(&old, &new))? {
                     return Ok(());
                 }
                 let bytes = self.model.remove(&from).expect("picked");
@@ -294,8 +300,8 @@ impl Run {
                 let Some(path) = rng.pick(&files).cloned() else {
                     return Ok(());
                 };
-                let done = retried(|| std::fs::remove_file(self.at(&path)));
-                if !self.done(format!("delete {path}"), done)? {
+                let at = self.at(&path);
+                if !self.attempt(format!("delete {path}"), || std::fs::remove_file(&at))? {
                     return Ok(());
                 }
                 self.model.remove(&path);
@@ -306,8 +312,8 @@ impl Run {
                 if self.model.contains_key(&path) {
                     return Ok(());
                 }
-                let done = retried(|| std::fs::create_dir_all(self.at(&path)));
-                if !self.done(format!("mkdir {path}"), done)? {
+                let at = self.at(&path);
+                if !self.attempt(format!("mkdir {path}"), || std::fs::create_dir_all(&at))? {
                     return Ok(());
                 }
                 self.model.insert(path, None);
@@ -321,8 +327,9 @@ impl Run {
                 if self.model.contains_key(&to) || self.at(&to).exists() {
                     return Ok(());
                 }
-                let done = retried(|| std::fs::rename(self.at(&from), self.at(&to)));
-                if !self.done(format!("rename folder {from} to {to}"), done)? {
+                let (old, new) = (self.at(&from), self.at(&to));
+                let what = format!("rename folder {from} to {to}");
+                if !self.attempt(what, || std::fs::rename(&old, &new))? {
                     return Ok(());
                 }
                 let inside = format!("{from}/");
@@ -353,6 +360,22 @@ impl Run {
     fn paths(&self, wanted: impl Fn(&Option<Vec<u8>>) -> bool) -> Vec<String> {
         let wanted = self.model.iter().filter(|(_, content)| wanted(content));
         wanted.map(|(path, _)| path.clone()).collect()
+    }
+
+    /// Make a change, and once more if the host died in it, as its user would.
+    /// The host may have taken it already, and then the next one goes through
+    /// with it. Returns whether it was made.
+    fn attempt(
+        &mut self,
+        what: String,
+        mut change: impl FnMut() -> io::Result<()>,
+    ) -> Result<bool, String> {
+        let done = retried(&mut change);
+        if self.done(what.clone(), done)? {
+            return Ok(true);
+        }
+        let done = retried(change);
+        self.done(format!("{what}, again"), done)
     }
 
     /// Whether a change was made. One that Windows was asking the host about

@@ -2470,7 +2470,7 @@ dependencies = [
 [[package]]
 name = "pdfs-core"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=552843427625dfdf5383ce168ebd3cff853487fa#552843427625dfdf5383ce168ebd3cff853487fa"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=9197a869f864596f415f6ac090d95a1ae4fc490f#9197a869f864596f415f6ac090d95a1ae4fc490f"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2501,7 +2501,7 @@ dependencies = [
 [[package]]
 name = "pdfs-drive"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=552843427625dfdf5383ce168ebd3cff853487fa#552843427625dfdf5383ce168ebd3cff853487fa"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=9197a869f864596f415f6ac090d95a1ae4fc490f#9197a869f864596f415f6ac090d95a1ae4fc490f"
 dependencies = [
  "async-trait",
  "futures",
@@ -2543,7 +2543,7 @@ dependencies = [
 [[package]]
 name = "pdfs-store"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=552843427625dfdf5383ce168ebd3cff853487fa#552843427625dfdf5383ce168ebd3cff853487fa"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=9197a869f864596f415f6ac090d95a1ae4fc490f#9197a869f864596f415f6ac090d95a1ae4fc490f"
 dependencies = [
  "libc",
  "parking_lot 0.13.0",
@@ -2560,7 +2560,7 @@ dependencies = [
 [[package]]
 name = "pdfs-vfs"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=552843427625dfdf5383ce168ebd3cff853487fa#552843427625dfdf5383ce168ebd3cff853487fa"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=9197a869f864596f415f6ac090d95a1ae4fc490f#9197a869f864596f415f6ac090d95a1ae4fc490f"
 dependencies = [
  "futures",
  "libc",
