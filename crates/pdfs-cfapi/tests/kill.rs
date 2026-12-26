@@ -389,9 +389,10 @@ impl Run {
         /// `ERROR_CLOUD_FILE_REQUEST_ABORTED`,
         /// `ERROR_CLOUD_FILE_REQUEST_CANCELED`,
         /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`,
-        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, and `ERROR_INVALID_HANDLE` in
-        /// the moment it dies.
-        const NO_HOST: [i32; 6] = [362, 393, 398, 404, 426, 6];
+        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, `ERROR_INVALID_HANDLE` in the
+        /// moment it dies, and `ERROR_OPERATION_ABORTED` for a change the user
+        /// cancelled.
+        const NO_HOST: [i32; 7] = [362, 393, 398, 404, 426, 6, 995];
         let served = self.host.is_some();
         let (done, replaced) = self.made(&change)?;
         self.note(format!("{what} = {done:?}"));
@@ -421,15 +422,21 @@ impl Run {
     }
 
     /// Make a change. If the host dies and the change goes on waiting for it,
-    /// start the next one, as Windows does not give up on a delete by itself.
-    /// Also returns whether it did.
+    /// start the next one, and then cancel the change, as its user would:
+    /// Windows does not give up on a delete by itself, and does not ask the
+    /// next host about it. Also returns whether a next one was started.
     fn made(
         &mut self,
         change: &(impl Fn() -> io::Result<()> + Sync),
     ) -> Result<(io::Result<()>, bool), String> {
         let served = self.host.is_some();
         std::thread::scope(|scope| {
-            let program = scope.spawn(|| retried(change));
+            let (tell, told) = std::sync::mpsc::channel();
+            let program = scope.spawn(move || {
+                let _ = tell.send(this_thread());
+                retried(change)
+            });
+            let thread = told.recv().map_err(|_| "a change did not start")?;
             let mut gone = None;
             let mut replaced = false;
             while !program.is_finished() {
@@ -440,6 +447,12 @@ impl Run {
                         self.start(0, Death::Never)?;
                         replaced = true;
                     }
+                }
+                let waited = gone.map(|since| since.elapsed());
+                if replaced && waited.is_some_and(|waited| waited > Duration::from_secs(10)) {
+                    self.note("the user cancels it".into());
+                    cancel(thread);
+                    gone = Some(Instant::now());
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -682,6 +695,26 @@ fn threads(pid: &str) -> String {
     match asked {
         Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
         Err(error) => format!("not known: {error}"),
+    }
+}
+
+fn this_thread() -> u32 {
+    // SAFETY: it only reads the id.
+    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Cancel what thread `id` waits for in the system, as "Cancel" in Explorer
+/// does.
+fn cancel(id: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::IO::CancelSynchronousIo;
+    use windows::Win32::System::Threading::{OpenThread, THREAD_TERMINATE};
+    // SAFETY: the handle is closed once, after its last use.
+    unsafe {
+        if let Ok(thread) = OpenThread(THREAD_TERMINATE, false, id) {
+            let _ = CancelSynchronousIo(thread);
+            let _ = CloseHandle(thread);
+        }
     }
 }
 
