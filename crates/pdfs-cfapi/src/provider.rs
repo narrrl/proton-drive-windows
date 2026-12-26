@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pdfs_core::lockrank::{Rank, Ranked};
-use pdfs_drive::{DriveApi, node_revision_id};
+use pdfs_drive::{DriveApi, node_revision_id, parse_uid};
 use pdfs_store::cache::ContentCache;
-use pdfs_store::db::Db;
+use pdfs_store::db::{Db, OP_CREATE, OP_RENAME, OP_REVISION, OP_TRASH, local_lid};
+use pdfs_vfs::ids::is_local_uid;
 use pdfs_vfs::listings::{ListError, Listings, ListingsHost};
 use pdfs_vfs::names::{Listing, Omitted, Platform};
 use pdfs_vfs::reads::{ReadError, ReadState, Reads, ReadsHost};
@@ -68,6 +69,138 @@ impl Parts {
     /// guard drops.
     pub fn state(&self) -> StateGuard<'_> {
         StateGuard::new(self.tree.lock(), &self.db)
+    }
+
+    /// What of `uid` changed here and is not through to Drive yet.
+    pub fn on_its_way(&self, uid: &NodeUid) -> OnItsWay {
+        let key = uid.to_string();
+        // The store also knows what an earlier run queued. If it cannot say,
+        // the item is left alone for now.
+        let queued = |kind| self.db.has_pending_op(&key, kind).unwrap_or(true);
+        OnItsWay {
+            edit: self.writes.is_queued(uid) || queued(OP_REVISION),
+            rename: queued(OP_RENAME),
+            trash: self.writes.hidden().contains(uid) || queued(OP_TRASH),
+        }
+    }
+
+    /// Whether `uid` has content that is not through to Drive yet: an edit, or
+    /// all of a new file.
+    pub fn content_on_its_way(&self, uid: &NodeUid) -> bool {
+        self.on_its_way(uid).edit
+            || self
+                .db
+                .has_pending_op(&uid.to_string(), OP_CREATE)
+                .unwrap_or(true)
+    }
+
+    /// Whether the revision `node` has was made here.
+    pub fn sealed_here(&self, node: &Node) -> bool {
+        let NodeKind::File { content_sha1, .. } = &node.kind else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let uid = node.uid.to_string();
+        let revision = node_revision_id(node);
+        let known = self.db.own_sealed_rev(&uid, now).ok().flatten();
+        revision.is_some() && revision == known
+            // A host killed right after an upload never learned the revision
+            // it made. The bytes it sent say the same.
+            || content_sha1
+                .as_ref()
+                .is_some_and(|sha1| self.db.sent_upload(&uid, sha1, now).unwrap_or(false))
+    }
+
+    /// [`Parts::sealed_here`] for the revision the tree has for `uid`, which
+    /// must be `revision`.
+    pub fn tree_sealed_here(&self, uid: &NodeUid, revision: &Option<String>) -> bool {
+        let node = {
+            let st = self.state();
+            let entry = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino));
+            entry.map(|entry| entry.node.clone())
+        };
+        node.is_some_and(|node| node_revision_id(&node) == *revision && self.sealed_here(&node))
+    }
+
+    /// The uid Drive gave the node queued under the stand-in `uid`, once its
+    /// create has landed.
+    pub fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
+        let lid = local_lid(&uid.to_string())?;
+        self.db
+            .uid_of_lid(lid)
+            .ok()
+            .flatten()
+            .and_then(|real| parse_uid(&real))
+            .filter(|real| real != uid)
+    }
+
+    /// Whether Drive's `node`, which the tree does not have, may be one that a
+    /// create made here was sent for and has not been answered yet. The tree
+    /// has it under its stand-in then.
+    pub fn may_be_made_here(&self, node: &Node) -> bool {
+        let Some(parent) = node.parent_uid.as_ref().map(NodeUid::to_string) else {
+            return false;
+        };
+        // The queue first: a create leaves it when its row takes the uid.
+        let sent = self.db.has_create_sent_as(&parent, &node.name, 0);
+        let withdrawn = self.db.queued_trashes_in(&parent);
+        if sent.unwrap_or(true) || withdrawn.is_ok_and(|(names, _)| names.contains(&node.name)) {
+            return true;
+        }
+        let stand_ins: Vec<NodeUid> = {
+            let st = self.state();
+            st.by_uid
+                .keys()
+                .filter(|uid| is_local_uid(uid))
+                .cloned()
+                .collect()
+        };
+        stand_ins
+            .iter()
+            .any(|uid| self.landed(uid).as_ref() == Some(&node.uid))
+    }
+
+    /// Whether the placeholder that carries `on_disk` is `meant`.
+    pub fn is_same(&self, on_disk: &NodeUid, meant: &NodeUid) -> bool {
+        on_disk == meant || self.landed(on_disk).as_ref() == Some(meant)
+    }
+
+    /// Whether the placeholder that carries `on_disk` is another item than
+    /// `meant`: one the tree has too. A stand-in the store no longer knows is
+    /// that of an item gone from Drive, so it can be the one meant.
+    pub fn is_another(&self, on_disk: &NodeUid, meant: &NodeUid) -> bool {
+        let known = |uid: &NodeUid| self.state().by_uid.contains_key(uid);
+        if on_disk == meant {
+            return false;
+        }
+        if known(on_disk) {
+            return true;
+        }
+        self.landed(on_disk)
+            .is_some_and(|real| real != *meant && known(&real))
+    }
+}
+
+/// What changed here and is not through to Drive yet. Until it is, what Drive
+/// says of the item is older than what the disk shows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OnItsWay {
+    pub edit: bool,
+    pub rename: bool,
+    pub trash: bool,
+}
+
+impl OnItsWay {
+    /// What is on its way in either of two looks. What Drive said between
+    /// them may be from before.
+    pub fn or(self, other: OnItsWay) -> OnItsWay {
+        OnItsWay {
+            edit: self.edit || other.edit,
+            rename: self.rename || other.rename,
+            trash: self.trash || other.trash,
+        }
     }
 }
 
@@ -184,8 +317,14 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
         let mut folders = vec![self.root.clone()];
         let mut restored = 0;
         while let Some(folder) = folders.pop() {
-            let nodes = match self.parts.db.children_if_listed(&folder) {
-                Ok(Some(nodes)) => nodes,
+            let nodes: Vec<Node> = match self.parts.db.children_if_listed(&folder) {
+                // The store keeps a file deleted here until its trash is
+                // through. Put back, it was in the way of the file that took
+                // its name.
+                Ok(Some(nodes)) => nodes
+                    .into_iter()
+                    .filter(|node| !self.parts.on_its_way(&node.uid).trash)
+                    .collect(),
                 Ok(None) => continue,
                 Err(error) => {
                     warn!(%folder, %error, "a listed folder could not be read from the store");
@@ -280,6 +419,17 @@ impl Provider<StandaloneHost> {
         host: StandaloneHost,
     ) -> Self {
         let writes = WriteState::default();
+        // What an earlier run deleted and Drive still has. Without it a new
+        // file of the same name took that node for its own, and the trash took
+        // the new content along.
+        match db.pending_ops() {
+            Ok(ops) => ops
+                .iter()
+                .filter(|op| op.kind == OP_TRASH)
+                .filter_map(|op| parse_uid(&op.uid))
+                .for_each(|uid| writes.hide(&uid)),
+            Err(error) => warn!(%error, "reading what is still to be deleted failed"),
+        }
         let parts = Parts {
             tree: Arc::new(Ranked::new(
                 Rank::State,
@@ -293,6 +443,26 @@ impl Provider<StandaloneHost> {
         let reads = Reads::new(ReadState::default(), drive, cache, writes, rt, host);
         Provider::new(root, parts, listings, reads)
     }
+}
+
+/// The items of `folder`, also while the tree has no listing of it.
+///
+/// The shared services drop a folder's listing when Drive has something in it
+/// that they do not know, such as a conflict copy, and count on the next look
+/// into the folder to list it again. Windows lists a folder once and never
+/// asks again, so what is on disk is still what the tree knew.
+/// [`crate::Remote`] lists it at the next poll.
+pub(crate) fn kids(st: &State, folder: u64) -> Vec<u64> {
+    if let Some(kids) = st.children.get(&folder) {
+        return kids.to_vec();
+    }
+    st.entries
+        .iter()
+        .filter(|(kid, entry)| {
+            entry.parent == folder && **kid != folder && !entry.unlinked && !entry.node.trashed
+        })
+        .map(|(kid, _)| *kid)
+        .collect()
 }
 
 pub(crate) fn placeholder(node: &Node, local: &str) -> Placeholder {
@@ -389,6 +559,45 @@ mod tests {
         assert_eq!(known(&third, &docs), Some(true));
         let b = f.drive.lookup("docs/b.txt").unwrap();
         assert!(third.parts().state().by_uid.contains_key(&b));
+    }
+
+    /// A host killed right after a file was deleted or made finds the one gone
+    /// and the other there.
+    #[test]
+    fn a_new_start_knows_what_was_changed_last() {
+        let f = Fixture::new();
+        let root = f.provider.root().clone();
+        let items = f.provider.placeholders(&root).unwrap().items;
+        let a = items.iter().find(|p| p.name == "a.txt").unwrap();
+        let parts = f.provider.parts();
+        let host = f.drive_host();
+        parts
+            .db
+            .replace_ops_with_trash(&a.identity.uid.to_string(), "a.txt", 1)
+            .unwrap();
+        host.drain()
+            .queue_local_node_authorized(&root, "made.txt", false, false)
+            .unwrap();
+
+        let node =
+            f.rt.block_on(DriveApi::get_node(&f.client, &root))
+                .unwrap()
+                .unwrap();
+        let next = Provider::standalone(
+            node,
+            Arc::new(f.client.clone()),
+            parts.db.clone(),
+            parts.cache.clone(),
+            f.rt.handle().clone(),
+        );
+        // The queue passes over the node of a file deleted here when a new one
+        // takes its name.
+        assert!(next.parts().writes.is_hidden(&a.identity.uid));
+        next.restore();
+        let shown = next.shown().remove(0).items;
+        let mut names: Vec<&str> = shown.values().map(|item| item.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["big.bin", "docs", "made.txt", "what？.txt"]);
     }
 
     #[test]

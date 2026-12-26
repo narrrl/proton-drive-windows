@@ -25,21 +25,25 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use pdfs_drive::{node_revision_id, node_size, parse_uid};
-use pdfs_store::db::local_lid;
 use pdfs_vfs::files::{FileError, Files, FilesHost, LocalBase};
 use pdfs_vfs::names::Platform;
 use pdfs_vfs::namespace::{Namespace, NamespaceError, NamespaceHost, RenameFlags};
 use proton_drive_rs::Node;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::identity::Identity;
-use crate::provider::Parts;
+use crate::provider::{Parts, kids};
+use crate::remote::Change;
 
 /// How long the disk may take to show a rename after Windows announced it.
 /// Shorter than a scan waits before it starts over, so a rename that never
 /// came is found then.
 const RENAMING: Duration = Duration::from_secs(10);
+
+/// How long the place an item was renamed from is remembered, for a rename
+/// that was announced and failed.
+const FAILED: Duration = Duration::from_secs(3600);
 
 /// Renames Windows announced and may not have done yet. The tree has the new
 /// name already, so a scan that meets the old one on disk must not take it for
@@ -50,14 +54,35 @@ struct Announced {
     /// When the running scan started to compare. What was announced shortly
     /// before that still counts, however long the scan takes.
     since: Option<Instant>,
+    /// Where on disk each item was when its rename was announced.
+    from: HashMap<NodeUid, (Instant, Vec<String>)>,
+    /// The same of an earlier run, until the first scan has looked at them.
+    left: Vec<(String, Vec<String>)>,
 }
+
+/// The `sync_state` key of the renames announced last, and where the items
+/// were: a rename the host was killed in never comes, and Windows does not ask
+/// the next one about it.
+const ANNOUNCED_KEY: &str = "cfapi_announced";
 
 impl Announced {
     fn forget_old(&mut self) {
+        self.from.retain(|_, (at, _)| at.elapsed() < FAILED);
         let since = self.since.unwrap_or_else(Instant::now);
         self.at
             .retain(|_, at| since.saturating_duration_since(*at) < RENAMING);
     }
+}
+
+/// What the disk has where the tree has no folder.
+#[derive(Clone, Debug)]
+pub enum OnDisk {
+    /// Nothing, or no folder.
+    Nothing,
+    /// A folder that is no placeholder: made here a moment ago.
+    New,
+    /// The placeholder of this folder.
+    Known(NodeUid),
 }
 
 /// Why a change from the sync root was refused or failed.
@@ -183,6 +208,12 @@ pub struct Local<H> {
     files: Files<H>,
     namespace: Namespace<H>,
     announced: Mutex<Announced>,
+    /// Held from the look at a name to the change of it. The Linux kernel lets
+    /// one change at a time into a folder, and the namespace service counts on
+    /// that; Windows asks about a rename while the watch takes a new file. With
+    /// both let in, the tree had two files of one name, and one of them got a
+    /// conflict name on Drive.
+    names: Mutex<()>,
 }
 
 impl<H, E> Local<H>
@@ -193,6 +224,14 @@ where
     /// The local side over `parts`, the tree and store a [`crate::Provider`]
     /// fills, with `host` behind both services.
     pub fn new(parts: Parts, host: H) -> Self {
+        let left = match parts.db.state_str(ANNOUNCED_KEY) {
+            Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                warn!(%error, "the renames an earlier run was asked about cannot be read");
+                Vec::new()
+            }
+        };
         Local {
             files: Files::new(
                 parts.tree.clone(),
@@ -208,7 +247,11 @@ where
                 host,
             ),
             parts,
-            announced: Mutex::default(),
+            announced: Mutex::new(Announced {
+                left,
+                ..Announced::default()
+            }),
+            names: Mutex::default(),
         }
     }
 
@@ -217,7 +260,7 @@ where
         // Asked apart from the tree: the store is not read under its lock.
         let landed = match known {
             Some(_) => None,
-            None => self.landed(uid),
+            None => self.parts.landed(uid),
         };
         let st = self.parts.state();
         let ino = match (known, landed) {
@@ -240,7 +283,7 @@ where
         if self.parts.state().by_uid.contains_key(uid) {
             return uid.clone();
         }
-        self.landed(uid).unwrap_or_else(|| uid.clone())
+        self.parts.landed(uid).unwrap_or_else(|| uid.clone())
     }
 
     /// Whether the tree has `uid` in `folder`, not on its way to the trash.
@@ -254,22 +297,42 @@ where
             .is_some_and(|e| e.parent == *folder && !e.unlinked)
     }
 
+    /// `change` as it is to be shown now, for one planned from the tree
+    /// alone. A file whose edit is on its way to Drive is left as it is, and
+    /// one whose revision was made here keeps its bytes.
+    pub fn to_show(&self, change: Change) -> Option<Change> {
+        match change {
+            Change::Refresh {
+                path,
+                identity,
+                is_dir: false,
+                dehydrate: true,
+            } => {
+                if self.parts.on_its_way(&identity.uid).edit {
+                    return None;
+                }
+                let dehydrate = !self
+                    .parts
+                    .tree_sealed_here(&identity.uid, &identity.revision);
+                Some(Change::Refresh {
+                    path,
+                    identity,
+                    is_dir: false,
+                    dehydrate,
+                })
+            }
+            change => Some(change),
+        }
+    }
+
+    /// The tree and store behind the services.
+    pub fn parts(&self) -> &Parts {
+        &self.parts
+    }
+
     /// The store behind the tree.
     pub fn db(&self) -> &pdfs_store::db::Db {
         &self.parts.db
-    }
-
-    /// The uid Drive gave the node queued under the stand-in `uid`, once its
-    /// create has landed.
-    fn landed(&self, uid: &NodeUid) -> Option<NodeUid> {
-        let lid = local_lid(&uid.to_string())?;
-        self.parts
-            .db
-            .uid_of_lid(lid)
-            .ok()
-            .flatten()
-            .and_then(|real| parse_uid(&real))
-            .filter(|real| real != uid)
     }
 
     /// The identity a placeholder for the tree's node `ino` carries.
@@ -286,12 +349,8 @@ where
         let mut ino = *st.roots.iter().next().ok_or(LocalError::Unknown)?;
         for name in names {
             let wanted = name.to_lowercase();
-            ino = st
-                .children
-                .get(&ino)
+            ino = kids(&st, ino)
                 .into_iter()
-                .flatten()
-                .copied()
                 .find(|kid| {
                     st.entries.get(kid).is_some_and(|e| {
                         !e.unlinked
@@ -307,9 +366,40 @@ where
         Ok(identity_of(node))
     }
 
+    /// [`Local::folder_at`], for a folder Drive may not have been told of yet.
+    /// `on_disk` says what the disk has under the names of a folder.
+    ///
+    /// One made here a moment ago is told to Drive now. One renamed while no
+    /// host ran is still under its old name in the tree until the scan comes to
+    /// it, and is known by its placeholder.
+    pub fn folder_made_at(
+        &self,
+        names: &[String],
+        on_disk: impl Fn(&[String]) -> OnDisk,
+    ) -> Result<Identity, LocalError<E>> {
+        let mut folder = self.folder_at(&[])?;
+        for depth in 1..=names.len() {
+            let path = &names[..depth];
+            folder = match self.folder_at(path) {
+                Err(LocalError::Unknown) => match on_disk(path) {
+                    OnDisk::New => match self.create_folder(&folder, &names[depth - 1]) {
+                        // The watch came to it at the same time.
+                        Err(_) => self.folder_at(path)?,
+                        made => made?,
+                    },
+                    OnDisk::Known(uid) => self.identity(self.find(&uid)?.ino)?,
+                    OnDisk::Nothing => return Err(LocalError::Unknown),
+                },
+                known => known?,
+            };
+        }
+        Ok(folder)
+    }
+
     /// The placeholder `id` is being deleted: trash its node. A folder must
     /// be empty, as Cloud Files deletes a folder's contents first.
     pub fn delete(&self, id: &Identity) -> Result<(), LocalError<E>> {
+        let _names = self.names.lock();
         let found = self.find(&id.uid)?;
         debug!(uid = %id.uid, name = found.name, "delete from the sync root");
         if found.is_dir {
@@ -361,6 +451,17 @@ where
         to: &NodeUid,
         local_name: &str,
     ) -> Result<(), LocalError<E>> {
+        let _names = self.names.lock();
+        self.rename_locked(uid, to, local_name)
+    }
+
+    /// [`Local::rename_into`], for a caller that holds `names`.
+    fn rename_locked(
+        &self,
+        uid: &NodeUid,
+        to: &NodeUid,
+        local_name: &str,
+    ) -> Result<(), LocalError<E>> {
         let found = self.find(uid)?;
         let new_parent = self.find(to)?.ino;
         let new_name = Platform::Windows.decode(local_name);
@@ -396,7 +497,7 @@ where
     fn named(&self, parent: u64, local_name: &str, is_dir: bool) -> Option<u64> {
         let wanted = local_name.to_lowercase();
         let st = self.parts.state();
-        st.children.get(&parent)?.iter().copied().find(|kid| {
+        kids(&st, parent).into_iter().find(|kid| {
             st.entries.get(kid).is_some_and(|e| {
                 !e.unlinked
                     && e.node.is_folder() == is_dir
@@ -415,6 +516,7 @@ where
         parent: &Identity,
         local_name: &str,
     ) -> Result<Identity, LocalError<E>> {
+        let _names = self.names.lock();
         let parent = self.find(&parent.uid)?.ino;
         if let Some(known) = self.named(parent, local_name, true) {
             return self.identity(known);
@@ -439,9 +541,133 @@ where
         local_name: &str,
         source: &Path,
     ) -> Result<Identity, LocalError<E>> {
+        self.take_file(parent, local_name, source, |_, _| false)
+    }
+
+    /// Note that Windows is about to rename `id`, which is at `from` on disk.
+    pub fn announce(&self, id: &Identity, from: Vec<String>) {
+        let mut announced = self.announced.lock();
+        announced.forget_old();
+        announced
+            .from
+            .insert(id.uid.clone(), (Instant::now(), from));
+        self.store_announced(&announced);
+    }
+
+    fn store_announced(&self, announced: &Announced) {
+        let now = announced.from.iter();
+        let mut all: Vec<_> = now
+            .map(|(uid, (_, from))| (uid.to_string(), from.clone()))
+            .collect();
+        all.extend(announced.left.iter().cloned());
+        let json = serde_json::to_string(&all).expect("names are JSON");
+        if let Err(error) = self.parts.db.set_state_str(ANNOUNCED_KEY, &json) {
+            warn!(%error, "the store took no note of a rename");
+        }
+    }
+
+    /// Take back the renames an earlier run was asked about and that never
+    /// reached the disk: it was killed before it could answer. `may_be_at`
+    /// says whether the item can be at a path, `is_at` that it is.
+    ///
+    /// Left in the tree, such a rename was done on Drive. The file it was to
+    /// replace, still on disk, landed beside it as a conflict copy.
+    pub fn take_back_left(
+        &self,
+        may_be_at: impl Fn(&[String], &NodeUid) -> bool,
+        is_at: impl Fn(&[String], &NodeUid) -> bool,
+    ) {
+        let left = self.announced.lock().left.clone();
+        if left.is_empty() {
+            return;
+        }
+        let Ok(root) = self.folder_at(&[]).and_then(|root| self.find(&root.uid)) else {
+            return;
+        };
+        for (uid, from) in left {
+            let Some(uid) = parse_uid(&uid).map(|uid| self.known_as(&uid)) else {
+                continue;
+            };
+            let to = {
+                let st = self.parts.state();
+                (st.by_uid.get(&uid)).and_then(|ino| crate::remote::local_path(&st, root.ino, *ino))
+            };
+            let hangs =
+                to.is_some_and(|to| to != from && !is_at(&to, &uid) && may_be_at(&from, &uid));
+            if hangs && let Some((name, folder)) = from.split_last() {
+                debug!(%uid, ?from, "a rename the last run was asked about never came");
+                let taken = self
+                    .folder_at(folder)
+                    .and_then(|folder| self.rename_into(&uid, &folder.uid, name));
+                if let Err(error) = taken {
+                    warn!(%uid, ?error, "a rename that never came could not be taken back");
+                }
+            }
+        }
+        let mut announced = self.announced.lock();
+        announced.left.clear();
+        self.store_announced(&announced);
+    }
+
+    /// Whether Drive's item `uid` is gone, as far as the store knows.
+    pub fn is_gone(&self, uid: &NodeUid) -> bool {
+        let uid = self.known_as(uid);
+        !self.parts.state().by_uid.contains_key(&uid)
+            && match self.parts.db.node_by_uid(&uid.to_string()) {
+                Ok(node) => node.is_none_or(|node| node.trashed),
+                Err(_) => false,
+            }
+    }
+
+    /// Whether the rename that gave the item `uid` its place in the tree has
+    /// not reached the disk: `is_at` says that the item is at a path. One that
+    /// never came is taken back. The caller holds `names`.
+    fn is_ahead(&self, uid: &NodeUid, is_at: impl Fn(&[String], &NodeUid) -> bool) -> bool {
+        let from: Vec<(NodeUid, Vec<String>)> = {
+            let announced = self.announced.lock();
+            let from = announced.from.iter();
+            from.map(|(uid, (_, path))| (uid.clone(), path.clone()))
+                .collect()
+        };
+        let Some((_, path)) = from.into_iter().find(|(id, _)| self.known_as(id) == *uid) else {
+            return false;
+        };
+        if !is_at(&path, uid) {
+            return false;
+        }
+        if !self.being_renamed().contains(uid)
+            && let Some((name, folder)) = path.split_last()
+            && let Ok(folder) = self.folder_at(folder)
+            && let Err(error) = self.rename_locked(uid, &folder.uid, name)
+        {
+            debug!(%uid, ?error, "a rename that never came could not be taken back");
+        }
+        true
+    }
+
+    /// [`Local::create_file`], for a file seen on disk. `is_at` says whether
+    /// the placeholder of an item is at a path.
+    ///
+    /// Between the moment Windows announces a rename over this file and the
+    /// moment it does it, the tree has the other item under the name and the
+    /// disk still has this file. Taken for that item's new content, its bytes
+    /// replaced the renamed file's on Drive.
+    pub fn take_file(
+        &self,
+        parent: &Identity,
+        local_name: &str,
+        source: &Path,
+        is_at: impl Fn(&[String], &NodeUid) -> bool,
+    ) -> Result<Identity, LocalError<E>> {
+        let names = self.names.lock();
         let parent = self.find(&parent.uid)?.ino;
         if let Some(known) = self.named(parent, local_name, false) {
             let base = self.identity(known)?;
+            if self.is_ahead(&base.uid, is_at) {
+                debug!(uid = %base.uid, name = local_name, "a rename over the file is under way");
+                return Err(LocalError::Namespace(NamespaceError::Busy));
+            }
+            drop(names);
             debug!(uid = %base.uid, name = local_name, "a file was replaced on disk");
             self.commit(&base, source)?;
             return self.identity(known);
@@ -449,11 +675,12 @@ where
         let made = self
             .namespace
             .create(parent, &Platform::Windows.decode(local_name))?;
+        drop(names);
         // The create opens the new file for writing, as `open(O_CREAT)` does.
         // Closed with nothing written, it commits nothing.
         self.files.release(made.ino, made.fh)?;
         let empty = identity_of(&made.node);
-        self.files.commit_whole_file(
+        let taken = self.files.commit_whole_file(
             made.ino,
             source,
             LocalBase {
@@ -461,7 +688,20 @@ where
                 size: empty.size,
                 revision_id: empty.revision,
             },
-        )?;
+        );
+        // A rename over the file, or its delete, came in between. What is on
+        // disk after that is looked at again.
+        let entry = self
+            .parts
+            .state()
+            .entries
+            .get(&made.ino)
+            .map(|e| e.unlinked);
+        if entry.unwrap_or(true) {
+            debug!(name = local_name, "a new file was replaced as it was taken");
+            return Err(LocalError::Namespace(NamespaceError::Busy));
+        }
+        taken?;
         self.identity(made.ino)
     }
 }
@@ -602,6 +842,56 @@ mod tests {
         assert_eq!(drive.keys().collect::<Vec<_>>(), ["big.bin", "what?.txt"]);
     }
 
+    /// Windows announces renames and deletes on its own threads, while the
+    /// watch queues new files, Drive's changes are polled and the queue
+    /// drains. None of them may wait for another for good.
+    #[test]
+    fn changes_from_every_side_at_once_do_not_block_each_other() {
+        const NAMES: [&str; 4] = ["a.txt", "b.txt", "c.bin", "d"];
+        let r = root();
+        let top = r.f.provider.root_identity();
+        r.listed(&top);
+        let until = Instant::now() + Duration::from_secs(4);
+        let steps = std::sync::atomic::AtomicU64::new(0);
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        let _workers = r.host.start_drain(3);
+        std::thread::scope(|scope| {
+            for seed in 0..4_u64 {
+                let (r, top, steps, done) = (&r, &top, &steps, done.clone());
+                scope.spawn(move || {
+                    let mut rng = pdfs_drive::sim::rng::Rng::new(seed);
+                    let source = r.f.dir.0.join(format!("source-{seed}"));
+                    let mut made: Vec<Identity> = Vec::new();
+                    while Instant::now() < until {
+                        let name = *rng.pick(&NAMES).unwrap();
+                        let known = rng.pick(&made).cloned();
+                        match (rng.below(10), known) {
+                            (0..4, Some(id)) => drop(r.local.rename(&id, top, name)),
+                            (4..5, Some(id)) => drop(r.local.delete(&id)),
+                            (5..7, Some(id)) => drop(r.local.commit(&id, &source)),
+                            _ => {
+                                let len = rng.between(1, 50) as usize;
+                                std::fs::write(&source, vec![b'x'; len]).unwrap();
+                                made.extend(r.local.create_file(top, name, &source));
+                            }
+                        }
+                        steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(done);
+                });
+            }
+            drop(done);
+            let limit = Duration::from_secs(30);
+            if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("blocked for good after {steps:?} steps");
+                std::process::abort();
+            }
+        });
+        let drained = r.host.wait_drained(Duration::from_secs(30));
+        let left = r.f.provider.parts().db.pending_ops().unwrap();
+        assert!(drained, "after {steps:?} steps the queue holds {left:#?}");
+    }
+
     /// However long a scan takes, it still knows of a rename announced just
     /// before it started; without a scan, an old one is forgotten.
     #[test]
@@ -615,10 +905,105 @@ mod tests {
         *r.local.announced.lock() = Announced {
             at: HashMap::from([(a.uid.clone(), announced)]),
             since: Some(started),
+            ..Announced::default()
         };
         assert_eq!(r.local.being_renamed(), HashSet::from([a.uid]));
         r.local.scanning(false);
         assert!(r.local.being_renamed().is_empty());
+    }
+
+    /// The host was killed as Windows asked it about a rename. That one never
+    /// comes, and the next host has to put the tree right.
+    #[test]
+    fn a_rename_the_last_run_did_not_answer_is_taken_back() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let (hangs, done) = (r.item(&top, "a.txt"), r.item(&top, "big.bin"));
+        for (id, from, to) in [
+            (&hangs, "a.txt", "new.txt"),
+            (&done, "big.bin", "moved.bin"),
+        ] {
+            r.local.announce(id, vec![from.to_string()]);
+            r.local.rename(id, &top, to).unwrap();
+        }
+        let next = Local::new(r.f.provider.parts().clone(), r.host.clone());
+        let disk = [("a.txt", &hangs.uid), ("moved.bin", &done.uid)];
+        let is_at = |at: &[String], uid: &NodeUid| {
+            disk.iter()
+                .any(|(name, there)| at == [name.to_string()] && *there == uid)
+        };
+        next.take_back_left(is_at, is_at);
+        let name = |id: &Identity| next.find(&id.uid).unwrap().name;
+        assert_eq!(name(&hangs), "a.txt");
+        assert_eq!(name(&done), "moved.bin");
+        let after = Local::new(r.f.provider.parts().clone(), r.host.clone());
+        assert!(after.announced.lock().left.is_empty(), "looked at once");
+    }
+
+    /// Windows asks about a rename over a file while the watch takes that file
+    /// as a new one. Whoever is first, one file has the name afterwards.
+    #[test]
+    fn a_rename_and_a_new_file_of_one_name_leave_one_file() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        r.listed(&top);
+        let source = r.f.dir.0.join("source");
+        std::fs::write(&source, b"new here").unwrap();
+        for round in 0..300 {
+            let name = format!("{round}.txt");
+            let moved = r
+                .local
+                .create_file(&top, &format!("{round}.old"), &source)
+                .unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    r.local.rename(&moved, &top, &name).unwrap();
+                });
+                start.wait();
+                // Busy, if the rename replaced it at once.
+                let _ = r.local.create_file(&top, &name, &source);
+            });
+            let mut names = r.tree_names(&top);
+            names.retain(|n| n.starts_with(&format!("{round}.")));
+            assert_eq!(names, [name], "round {round}");
+        }
+    }
+
+    /// Windows asks before it renames a file over another, and the watch can
+    /// come to the old one in between.
+    #[test]
+    fn a_file_about_to_be_replaced_is_not_the_new_ones_content() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        let old = r.f.dir.0.join("old");
+        std::fs::write(&old, b"what is replaced").unwrap();
+        r.local.announce(&a, vec!["a.txt".into()]);
+        r.local.rename(&a, &top, "big.bin").unwrap();
+        let before = |at: &[String], uid: &NodeUid| at == ["a.txt"] && *uid == a.uid;
+        let taken = r.local.take_file(&top, "big.bin", &old, before);
+        assert!(matches!(
+            taken,
+            Err(LocalError::Namespace(NamespaceError::Busy))
+        ));
+        assert_eq!(
+            r.drained()["big.bin"],
+            Entry::File(Arc::new(b"alpha".to_vec()))
+        );
+
+        // A rename that never came: the file under the name is another one.
+        r.local.announced.lock().at.clear();
+        assert!(r.local.take_file(&top, "big.bin", &old, before).is_err());
+        assert!(r.tree_names(&top).contains(&"a.txt".to_string()));
+        r.local.take_file(&top, "big.bin", &old, before).unwrap();
+        let drive = r.drained();
+        assert_eq!(drive["a.txt"], Entry::File(Arc::new(b"alpha".to_vec())));
+        assert_eq!(
+            drive["big.bin"],
+            Entry::File(Arc::new(b"what is replaced".to_vec()))
+        );
     }
 
     #[test]
@@ -639,6 +1024,47 @@ mod tests {
         assert_eq!(
             r.drained().get("docs/really?.txt").cloned(),
             file_with(b"alpha")
+        );
+    }
+
+    /// Someone makes a folder and moves a file into it at once, before the
+    /// watch has told Drive of the folder.
+    #[test]
+    fn a_file_moves_into_a_folder_made_a_moment_ago() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        let names = ["new".to_string(), "inner".to_string()];
+        assert!(matches!(
+            r.local.folder_made_at(&names, |_| OnDisk::Nothing),
+            Err(LocalError::Unknown)
+        ));
+        let inner = r.local.folder_made_at(&names, |_| OnDisk::New).unwrap();
+        r.local.rename(&a, &inner, "a.txt").unwrap();
+        // The watch comes to the folders later, and makes no second ones.
+        let new = r.local.create_folder(&top, "new").unwrap();
+        assert_eq!(r.local.create_folder(&new, "inner").unwrap().uid, inner.uid);
+        assert_eq!(
+            r.drained().get("new/inner/a.txt").cloned(),
+            file_with(b"alpha")
+        );
+    }
+
+    /// Renamed while no host ran, a folder is under its old name in the tree
+    /// until the scan comes to it. Its placeholder says which one it is.
+    #[test]
+    fn a_folder_renamed_without_a_host_is_known_by_its_placeholder() {
+        let r = root();
+        let docs = r.item(&r.f.provider.root_identity(), "docs");
+        let names = ["papers".to_string()];
+        let found = r
+            .local
+            .folder_made_at(&names, |_| OnDisk::Known(docs.uid.clone()))
+            .unwrap();
+        assert_eq!(found.uid, docs.uid);
+        assert!(
+            !r.tree_names(&r.f.provider.root_identity())
+                .contains(&"papers".to_string())
         );
     }
 

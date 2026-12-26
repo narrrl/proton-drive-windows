@@ -21,18 +21,19 @@ use std::time::Duration;
 
 use pdfs_vfs::listings::ListingsHost;
 use pdfs_vfs::reads::ReadsHost;
+use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::Identity;
-use crate::pinning::{Pins, Populate};
-use crate::provider::Placeholder;
+use crate::pinning::{Pins, Populate, state};
+use crate::provider::{Parts, Placeholder};
 use crate::remote::{Change, RefreshAction, Remote, refresh_action};
 use crate::scan::{self, Behind};
 use crate::syncroot::{create_info, fs_metadata, wide};
-use crate::watch::{open, placeholder_state};
+use crate::watch::{Owned, open, peek, placeholder_state};
 
 /// What the follower waits for.
 #[derive(Clone)]
@@ -89,7 +90,8 @@ impl Follow {
                     while !gate.ready.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
                         std::thread::park_timeout(Duration::from_millis(100));
                     }
-                    let db = remote.provider().parts().db.clone();
+                    let parts = remote.provider().parts().clone();
+                    let db = parts.db.clone();
                     let mut showing = scan::behind(&db) != Behind::Nothing;
                     while !stop.load(Ordering::SeqCst) {
                         if gate.held.load(Ordering::SeqCst) {
@@ -101,13 +103,16 @@ impl Follow {
                                 scan::set_showing(&db, true).map_err(|e| e.to_string())?;
                                 showing = true;
                             }
-                            apply(&root, change)?;
+                            apply(&root, &parts, change)?;
                             keep_pinned(&root, &pins, change);
                             Ok(())
                         });
-                        if applied.is_ok() && showing {
-                            match scan::set_showing(&db, false) {
-                                Ok(()) => showing = false,
+                        // A file held back is behind too, should the host end
+                        // before its edit is through.
+                        let behind = remote.holds_back() || (applied.is_err() && showing);
+                        if behind != showing {
+                            match scan::set_showing(&db, behind) {
+                                Ok(()) => showing = behind,
                                 Err(error) => warn!(%error, "the store took no note"),
                             }
                         }
@@ -170,8 +175,24 @@ fn at(root: &Path, names: &[String]) -> PathBuf {
 }
 
 /// Apply one change to the sync root at `root`.
-pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
+pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> {
+    // The change names a place, and the user may have put something else there
+    // since: that is not what Drive moved, changed or deleted.
+    let meant = match change {
+        Change::Create { .. } => None,
+        Change::Refresh { path, identity, .. } => Some((path, &identity.uid)),
+        Change::Move { uid, from, .. } => Some((from, uid)),
+        Change::Remove { uid, path } => Some((path, uid)),
+    };
+    if let Some((path, uid)) = meant
+        && let Some(on_disk) = identity_of(&at(root, path))
+        && parts.is_another(&on_disk.uid, uid)
+    {
+        debug!(?path, %uid, on_disk = %on_disk.uid, "another item is there now");
+        return Ok(());
+    }
     match change {
+        Change::Create { item, .. } if gone(parts, &item.identity.uid) => Ok(()),
         Change::Create { folder, item } => create(&at(root, folder), item),
         Change::Refresh {
             path,
@@ -181,6 +202,17 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
         } => {
             let target = at(root, path);
             if std::fs::symlink_metadata(&target).is_err() {
+                // Windows announced a rename and has yet to do it, or the item
+                // was deleted here just now.
+                if parts.on_its_way(&identity.uid).rename || gone(parts, &identity.uid) {
+                    return Ok(());
+                }
+                // Drive refused the name it has here, and it landed under
+                // another.
+                if let Some(here) = beside(&target, parts, &identity.uid) {
+                    rename(&here, &target)?;
+                    return refresh(&target, identity, *is_dir, *dehydrate);
+                }
                 // Made in the tree but not on disk: the last try stopped
                 // between the two.
                 let Some((name, folder)) = path.split_last() else {
@@ -197,7 +229,7 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
             }
             refresh(&target, identity, *is_dir, *dehydrate)
         }
-        Change::Move { from, to } => {
+        Change::Move { from, to, .. } => {
             let (from, to) = (at(root, from), at(root, to));
             if std::fs::symlink_metadata(&from).is_err() {
                 return Ok(());
@@ -205,22 +237,17 @@ pub fn apply(root: &Path, change: &Change) -> Result<(), String> {
             if clear_the_way(&from, &to)? {
                 return Ok(());
             }
-            // A rename takes a placeholder out of sync, even ours: put back
-            // what it was, or the watch would take it for a local edit.
-            let was_in_sync = matches!(
-                open(&from).map(|handle| placeholder_state(&handle)),
-                Ok(Ok(Some((true, _))))
-            );
-            std::fs::rename(&from, &to)
-                .map_err(|error| format!("moving {} failed: {error}", from.display()))?;
-            if was_in_sync {
-                mark_in_sync(&to)
-                    .map_err(|error| format!("marking {} in sync failed: {error}", to.display()))?;
-            }
-            Ok(())
+            rename(&from, &to)
         }
-        Change::Remove { path } => remove(&at(root, path)),
+        Change::Remove { path, .. } => remove(&at(root, path)),
     }
+}
+
+/// Whether the item `uid` was deleted here, or has left the tree. Made again
+/// from what Drive said of it before, it was a file nothing knows: what was
+/// written to it was not taken, and it could not be renamed.
+fn gone(parts: &Parts, uid: &NodeUid) -> bool {
+    parts.on_its_way(uid).trash || !parts.state().by_uid.contains_key(uid)
 }
 
 /// Make sure that moving `from` to `to` replaces nothing Drive does not have.
@@ -230,11 +257,7 @@ fn clear_the_way(from: &Path, to: &Path) -> Result<bool, String> {
     if same_name || std::fs::symlink_metadata(to).is_err() {
         return Ok(false);
     }
-    let identity = |path: &Path| {
-        let state = open(path).and_then(|handle| placeholder_state(&handle));
-        state.ok().flatten().and_then(|(_, identity)| identity)
-    };
-    if let (Some(old), Some(new)) = (identity(from), identity(to))
+    if let (Some(old), Some(new)) = (identity_of(from), identity_of(to))
         && old.uid == new.uid
     {
         remove(from)?;
@@ -247,6 +270,38 @@ fn clear_the_way(from: &Path, to: &Path) -> Result<bool, String> {
         "{} is in the way and is not on Drive yet",
         to.display()
     ))
+}
+
+/// Move the item at `from` to `to`, which is free.
+fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    // A rename takes a placeholder out of sync, even ours: put back what it
+    // was, or the watch would take it for a local edit.
+    let was_in_sync = matches!(
+        open(from).map(|handle| placeholder_state(&handle)),
+        Ok(Ok(Some((true, _))))
+    );
+    std::fs::rename(from, to)
+        .map_err(|error| format!("moving {} failed: {error}", from.display()))?;
+    if was_in_sync {
+        mark_in_sync(to)
+            .map_err(|error| format!("marking {} in sync failed: {error}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// The placeholder of `uid` in the folder of `target`, under another name.
+fn beside(target: &Path, parts: &Parts, uid: &NodeUid) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(target.parent()?).ok()?;
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| identity_of(path).is_some_and(|on_disk| parts.is_same(&on_disk.uid, uid)))
+}
+
+/// What the placeholder at `path` stands for.
+fn identity_of(path: &Path) -> Option<Identity> {
+    let state = peek(path).and_then(|handle| placeholder_state(&handle));
+    state.ok().flatten().and_then(|(_, identity)| identity)
 }
 
 /// Make the placeholder `item` in `folder`, unless it is there already. A
@@ -284,7 +339,14 @@ fn refresh(path: &Path, identity: &Identity, is_dir: bool, dehydrate: bool) -> R
         }
         Err(error) => return Err(format!("reading {} failed: {error}", path.display())),
     };
-    let action = refresh_action(on_disk.as_ref(), in_sync, identity, is_dir, dehydrate);
+    let action = refresh_action(
+        on_disk.as_ref(),
+        in_sync,
+        held(&handle, path),
+        identity,
+        is_dir,
+        dehydrate,
+    );
     debug!(path = %path.display(), ?action, "refreshing a placeholder");
     let flags = match action {
         RefreshAction::Nothing => return Ok(()),
@@ -297,6 +359,13 @@ fn refresh(path: &Path, identity: &Identity, is_dir: bool, dehydrate: bool) -> R
     };
     update(handle.0, identity, is_dir, flags)
         .map_err(|error| format!("updating {} failed: {error}", path.display()))
+}
+
+/// How many bytes the open file has here, `None` for an online-only one.
+fn held(handle: &Owned, path: &Path) -> Option<u64> {
+    let len = std::fs::symlink_metadata(path).ok()?.len();
+    let online_only = matches!(state(handle), Ok(Some(state)) if state.on_disk == 0);
+    (len == 0 || !online_only).then_some(len)
 }
 
 fn update(

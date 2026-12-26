@@ -4,7 +4,8 @@
 //! Windows calls a provider back for what it needs (a listing, missing
 //! bytes) and for a delete or rename it may refuse, but not for a write. Like
 //! OneDrive, the provider watches the root with `ReadDirectoryChangesW`. A
-//! write clears a placeholder's in-sync state, and a new item is no
+//! write clears a placeholder's in-sync state (one that only appends does not,
+//! but changes the length: [`placeholder_state`]), and a new item is no
 //! placeholder at all, so each changed path is settled by what it is now:
 //!
 //! * a placeholder still in sync: nothing to do, which also covers the
@@ -46,18 +47,19 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    FILE_ACTION_RENAMED_NEW_NAME, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
     ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::CancelIoEx;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::{Identity, MAX_LEN};
-use crate::local::{Local, LocalError, Refusal, below_root};
+use crate::local::{Local, LocalError, OnDisk, Refusal, below_root};
 use crate::pinning::{Pins, state};
 use crate::provider::Shown;
 use crate::remote::Change;
@@ -119,7 +121,7 @@ pub(crate) fn open(path: &Path) -> windows::core::Result<Owned> {
 
 /// Open `path` only to look at it: no other program is kept from it, and none
 /// that has it open keeps us out.
-fn peek(path: &Path) -> windows::core::Result<Owned> {
+pub(crate) fn peek(path: &Path) -> windows::core::Result<Owned> {
     let wide_path = wide(path);
     // SAFETY: a NUL-terminated wide path; the handle is owned by `Owned`.
     let handle = unsafe {
@@ -136,8 +138,25 @@ fn peek(path: &Path) -> windows::core::Result<Owned> {
     Ok(Owned(handle))
 }
 
+/// What folder is at `path`.
+pub(crate) fn folder_on_disk(path: &Path) -> OnDisk {
+    if !path.is_dir() {
+        return OnDisk::Nothing;
+    }
+    match peek(path).and_then(|handle| placeholder_state(&handle)) {
+        Ok(None) => OnDisk::New,
+        Ok(Some((_, Some(id)))) => OnDisk::Known(id.uid),
+        _ => OnDisk::Nothing,
+    }
+}
+
 /// The placeholder state of the open item: `None` for an item that is no
 /// placeholder. The identity is `None` for one this provider did not write.
+///
+/// Windows leaves the in-sync state of a file alone when a program that may
+/// only append adds to it, as one that keeps a log does. The identity says how
+/// long the file was when it was last in sync, so with another length it is
+/// not.
 pub(crate) fn placeholder_state(
     handle: &Owned,
 ) -> windows::core::Result<Option<(bool, Option<Identity>)>> {
@@ -166,7 +185,21 @@ pub(crate) fn placeholder_state(
     let length = (info.FileIdentityLength as usize).min(MAX_LEN);
     // SAFETY: the identity follows the struct inside the buffer.
     let bytes = unsafe { std::slice::from_raw_parts(info.FileIdentity.as_ptr(), length) };
-    Ok(Some((in_sync, Identity::decode(bytes))))
+    let identity = Identity::decode(bytes);
+    let in_sync = in_sync
+        && identity
+            .as_ref()
+            .is_none_or(|id| file_len(handle).is_none_or(|len| len == id.size));
+    Ok(Some((in_sync, identity)))
+}
+
+/// How long the open file is, `None` for a folder or when Windows cannot say.
+fn file_len(handle: &Owned) -> Option<u64> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and the struct outlives the call.
+    unsafe { GetFileInformationByHandle(handle.0, &mut info) }.ok()?;
+    let len = u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow);
+    (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0).then_some(len)
 }
 
 /// Whether the open file still holds the bytes of the revision it stands for,
@@ -295,6 +328,24 @@ impl<L: ChangeHost> Settler<L> {
             Some((false, Some(id))) => {
                 debug!(path = %path.display(), uid = %id.uid, "a hydrated file changed");
                 match local.commit(&id, path) {
+                    // Deleted on Drive, or replaced by a rename the tree got
+                    // wrong: what is in it is a new file's.
+                    Err(LocalError::Unknown) if local.is_gone(&id.uid) => {
+                        let parent = match local.folder_at(&names) {
+                            Ok(parent) => parent,
+                            Err(error) => return refused(error, path),
+                        };
+                        debug!(path = %path.display(), "Drive does not have the file any more; it is a new one");
+                        let made =
+                            local.take_file(&parent, &name, path, |at, uid| self.is_at(at, uid));
+                        match made {
+                            Ok(id) => {
+                                mark_in_sync(&handle, &id, path);
+                                Settled::Done
+                            }
+                            Err(error) => refused(error, path),
+                        }
+                    }
                     Ok(()) => {
                         let id = Identity {
                             size: metadata.len(),
@@ -315,7 +366,7 @@ impl<L: ChangeHost> Settler<L> {
                 let made = if metadata.is_dir() {
                     local.create_folder(&parent, &name)
                 } else {
-                    local.create_file(&parent, &name, path)
+                    local.take_file(&parent, &name, path, |at, uid| self.is_at(at, uid))
                 };
                 match made {
                     Ok(id) => {
@@ -377,6 +428,11 @@ impl<L: ChangeHost> Settler<L> {
                 State::Foreign
             }
         }
+    }
+
+    /// Whether the placeholder of `uid` is at `names`.
+    fn is_at(&self, names: &[String], uid: &NodeUid) -> bool {
+        matches!(self.state_at(&self.at(names)), State::Held { id, .. } if id.uid == *uid)
     }
 
     fn at(&self, names: &[String]) -> PathBuf {
@@ -464,6 +520,19 @@ impl<L: ChangeHost> Settler<L> {
         let started = Instant::now();
         let base = PathBuf::from(&self.root);
         let mut behind = scan::behind(self.local.db());
+        self.local.take_back_left(
+            |at, uid| {
+                let path = self.at(at);
+                std::fs::symlink_metadata(&path).is_ok()
+                    && match self.state_at(&path) {
+                        State::Held { id, .. } => id.uid == *uid,
+                        // Windows holds on to the item, and says nothing of it.
+                        State::Foreign => true,
+                        State::New => false,
+                    }
+            },
+            |at, uid| self.is_at(at, uid),
+        );
         // Each round goes one folder deeper at the least, or ends.
         for _ in 0..SCAN_ROUNDS {
             self.local.scanning(true);
@@ -504,16 +573,27 @@ impl<L: ChangeHost> Settler<L> {
                         }
                     }
                     Step::Show(change) => {
-                        // Trashed or moved since the tree was read.
-                        if let Change::Create { folder, item } = &change
-                            && !self
+                        let Some(change) = self.local.to_show(change) else {
+                            continue;
+                        };
+                        if let Change::Create { folder, item } = &change {
+                            // Deleted while no host ran, and saved before that.
+                            // The tree has the size from before the save. Drive
+                            // tells of the file once the save is through.
+                            if self.local.parts().content_on_its_way(&item.identity.uid) {
+                                continue;
+                            }
+                            // Trashed or moved since the tree was read.
+                            if !self
                                 .local
                                 .folder_at(folder)
                                 .is_ok_and(|f| self.local.holds(&f.uid, &item.identity.uid))
-                        {
-                            continue;
+                            {
+                                continue;
+                            }
                         }
-                        if let Err(error) = crate::follow::apply(&base, &change) {
+                        if let Err(error) = crate::follow::apply(&base, self.local.parts(), &change)
+                        {
                             warn!(error, "showing what Drive has failed");
                             whole = false;
                         }

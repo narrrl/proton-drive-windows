@@ -69,6 +69,7 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
       - name: Tests
+        timeout-minutes: 15
         run: cargo test --workspace --locked --all-features -- --nocapture
 
       # With no session stored, the host says how to sign in. This reads

@@ -57,12 +57,6 @@ impl Default for Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
-        let dir = TempDir::new("state");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
         let drive = FakeDrive::new();
         drive.set_block_pattern(vec![1 << 20]);
         let big: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
@@ -71,6 +65,24 @@ impl Fixture {
         drive.device().mkdir("docs");
         drive.device().write("docs/b.txt", b"beta");
         drive.device().write("what?.txt", b"why");
+        Fixture {
+            big,
+            ..Self::over(drive)
+        }
+    }
+
+    /// A Drive nobody has put anything on, as a new account's is.
+    pub fn empty() -> Self {
+        Self::over(FakeDrive::new())
+    }
+
+    fn over(drive: Arc<FakeDrive>) -> Self {
+        let dir = TempDir::new("state");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         let client = drive.client(3, Faults::none());
         let db = Arc::new(Db::open(&dir.0.join("cache.db")).unwrap());
         let root = drive.root();
@@ -92,7 +104,7 @@ impl Fixture {
             provider: Arc::new(provider),
             drive,
             client,
-            big,
+            big: Vec::new(),
             rt,
             dir,
         }
