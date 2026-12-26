@@ -230,7 +230,9 @@ impl Run {
                 let path = free(self, rng, &FILES);
                 let bytes: Vec<u8> = content(rng);
                 let done = retried(|| std::fs::write(self.at(&path), &bytes));
-                self.done(format!("write {path} ({} bytes)", bytes.len()), done)?;
+                if !self.done(format!("write {path} ({} bytes)", bytes.len()), done)? {
+                    return Ok(());
+                }
                 self.model.insert(path, Some(bytes));
             }
             40..55 => {
@@ -240,7 +242,9 @@ impl Run {
                 let more: Vec<u8> = content(rng);
                 let done = retried(|| OpenOptions::new().append(true).open(self.at(&path)))
                     .and_then(|mut file: File| file.write_all(&more));
-                self.done(format!("append {} bytes to {path}", more.len()), done)?;
+                if !self.done(format!("append {} bytes to {path}", more.len()), done)? {
+                    return Ok(());
+                }
                 if let Some(Some(bytes)) = self.model.get_mut(&path) {
                     bytes.extend(more);
                 }
@@ -254,7 +258,9 @@ impl Run {
                     return Ok(());
                 }
                 let done = retried(|| std::fs::rename(self.at(&from), self.at(&to)));
-                self.done(format!("rename {from} to {to}"), done)?;
+                if !self.done(format!("rename {from} to {to}"), done)? {
+                    return Ok(());
+                }
                 let bytes = self.model.remove(&from).expect("picked");
                 self.model.insert(to, bytes);
                 self.deleted.insert(from);
@@ -264,7 +270,9 @@ impl Run {
                     return Ok(());
                 };
                 let done = retried(|| std::fs::remove_file(self.at(&path)));
-                self.done(format!("delete {path}"), done)?;
+                if !self.done(format!("delete {path}"), done)? {
+                    return Ok(());
+                }
                 self.model.remove(&path);
                 self.deleted.insert(path);
             }
@@ -274,7 +282,9 @@ impl Run {
                     return Ok(());
                 }
                 let done = retried(|| std::fs::create_dir_all(self.at(&path)));
-                self.done(format!("mkdir {path}"), done)?;
+                if !self.done(format!("mkdir {path}"), done)? {
+                    return Ok(());
+                }
                 self.model.insert(path, None);
             }
             _ => {
@@ -287,7 +297,9 @@ impl Run {
                     return Ok(());
                 }
                 let done = retried(|| std::fs::rename(self.at(&from), self.at(&to)));
-                self.done(format!("rename folder {from} to {to}"), done)?;
+                if !self.done(format!("rename folder {from} to {to}"), done)? {
+                    return Ok(());
+                }
                 let inside = format!("{from}/");
                 for path in self.paths(|_| true) {
                     let Some(rest) = path.strip_prefix(&inside) else {
@@ -298,6 +310,14 @@ impl Run {
                     self.deleted.insert(path);
                 }
                 self.model.remove(&from);
+                // So does what a kill brought back in it.
+                let back: Vec<String> = self
+                    .deleted
+                    .iter()
+                    .filter_map(|path| path.strip_prefix(&inside))
+                    .map(|rest| format!("{to}/{rest}"))
+                    .collect();
+                self.deleted.extend(back);
                 self.model.insert(to, None);
                 self.deleted.insert(from);
             }
@@ -310,9 +330,24 @@ impl Run {
         wanted.map(|(path, _)| path.clone()).collect()
     }
 
-    fn done(&mut self, what: String, done: io::Result<()>) -> Result<(), String> {
+    /// Whether a change was made. One that Windows was asking the host about
+    /// as the host died is refused, after a minute at most, and so is one of
+    /// an online-only file without a host. The user has what they had then.
+    fn done(&mut self, what: String, done: io::Result<()>) -> Result<bool, String> {
+        /// `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING`,
+        /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`,
+        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`.
+        const NO_HOST: [i32; 3] = [362, 404, 426];
         self.note(format!("{what} = {done:?}"));
-        done.map_err(|error| format!("the folder refuses: {what}: {error}"))
+        match done {
+            Ok(()) => Ok(true),
+            Err(error)
+                if error.raw_os_error().is_some_and(|e| NO_HOST.contains(&e)) && self.dead() =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(format!("the folder refuses: {what}: {error}")),
+        }
     }
 
     /// Wait until the folder and Drive agree and stay so, then compare them

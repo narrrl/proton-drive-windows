@@ -643,6 +643,56 @@ mod tests {
         assert_eq!(drive.keys().collect::<Vec<_>>(), ["big.bin", "what?.txt"]);
     }
 
+    /// Windows announces renames and deletes on its own threads, while the
+    /// watch queues new files, Drive's changes are polled and the queue
+    /// drains. None of them may wait for another for good.
+    #[test]
+    fn changes_from_every_side_at_once_do_not_block_each_other() {
+        const NAMES: [&str; 4] = ["a.txt", "b.txt", "c.bin", "d"];
+        let r = root();
+        let top = r.f.provider.root_identity();
+        r.listed(&top);
+        let until = Instant::now() + Duration::from_secs(4);
+        let steps = std::sync::atomic::AtomicU64::new(0);
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        let _workers = r.host.start_drain(3);
+        std::thread::scope(|scope| {
+            for seed in 0..4_u64 {
+                let (r, top, steps, done) = (&r, &top, &steps, done.clone());
+                scope.spawn(move || {
+                    let mut rng = pdfs_drive::sim::rng::Rng::new(seed);
+                    let source = r.f.dir.0.join(format!("source-{seed}"));
+                    let mut made: Vec<Identity> = Vec::new();
+                    while Instant::now() < until {
+                        let name = *rng.pick(&NAMES).unwrap();
+                        let known = rng.pick(&made).cloned();
+                        match (rng.below(10), known) {
+                            (0..4, Some(id)) => drop(r.local.rename(&id, top, name)),
+                            (4..5, Some(id)) => drop(r.local.delete(&id)),
+                            (5..7, Some(id)) => drop(r.local.commit(&id, &source)),
+                            _ => {
+                                let len = rng.between(1, 50) as usize;
+                                std::fs::write(&source, vec![b'x'; len]).unwrap();
+                                made.extend(r.local.create_file(top, name, &source));
+                            }
+                        }
+                        steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(done);
+                });
+            }
+            drop(done);
+            let limit = Duration::from_secs(30);
+            if ended.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("blocked for good after {steps:?} steps");
+                std::process::abort();
+            }
+        });
+        let drained = r.host.wait_drained(Duration::from_secs(30));
+        let left = r.f.provider.parts().db.pending_ops().unwrap();
+        assert!(drained, "after {steps:?} steps the queue holds {left:#?}");
+    }
+
     /// However long a scan takes, it still knows of a rename announced just
     /// before it started; without a scan, an old one is forgotten.
     #[test]
