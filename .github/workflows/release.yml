@@ -58,16 +58,33 @@ jobs:
             mv "built/pdfs-host-$arch.msi" "dist/proton-drive-windows-$VERSION-$arch.msi"
             mv "built/pdfs-host-portable-$arch.zip" "dist/proton-drive-windows-$VERSION-$arch-portable.zip"
           done
-          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           packaging/release-notes.sh "$VERSION" > notes.md
-      # Lets anyone check with `gh attestation verify` that a file was built
-      # here from this tag.
-      - uses: actions/attest-build-provenance@v4
+      # Adds the list of crates and SHA256SUMS, and attests that this workflow
+      # built the files, so that `gh attestation verify` can tell.
+      - name: Checksums, SBOM and provenance
+        uses: narrrl/proton-rs/.github/actions/release-files@f6936ef67a779218de728ba3ee92800e4e53abf9
         with:
-          subject-path: dist/*
+          directory: dist
+          name: proton-drive-windows
+          version: ${{ env.VERSION }}
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
             --title "Proton Drive for Windows $VERSION" --notes-file notes.md
+
+  # Downloads the published release as a user would, and checks every file
+  # against its checksum and attestation.
+  verify-release:
+    name: Check the published release
+    needs: publish
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: narrrl/proton-rs/.github/actions/release-check@f6936ef67a779218de728ba3ee92800e4e53abf9
+        with:
+          tag: ${{ github.ref_name }}
