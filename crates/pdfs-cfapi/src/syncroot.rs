@@ -643,8 +643,9 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
                     // the user moves things into it already.
                     let to = context.local.folder_made_at(&names, |folder| {
                         let root = std::path::PathBuf::from(&context.root);
-                        let path = folder.iter().fold(root, |path, name| path.join(name));
-                        path.is_dir() && crate::watch::is_plain(&path)
+                        crate::watch::folder_on_disk(
+                            &folder.iter().fold(root, |path, name| path.join(name)),
+                        )
                     })?;
                     context.local.rename(&id, &to, &name)
                 })),

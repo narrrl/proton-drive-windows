@@ -150,6 +150,17 @@ impl Run {
             .is_none_or(|host| !matches!(host.try_wait(), Ok(None)))
     }
 
+    fn dies_within(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while !self.dead() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     /// Kill the host if it still runs.
     fn end(&mut self) {
         if let Some(mut host) = self.host.take() {
@@ -336,13 +347,15 @@ impl Run {
     fn done(&mut self, what: String, done: io::Result<()>) -> Result<bool, String> {
         /// `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING`,
         /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`,
-        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`.
-        const NO_HOST: [i32; 3] = [362, 404, 426];
+        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, and `ERROR_INVALID_HANDLE` in
+        /// the moment it dies.
+        const NO_HOST: [i32; 4] = [362, 404, 426, 6];
         self.note(format!("{what} = {done:?}"));
         match done {
             Ok(()) => Ok(true),
             Err(error)
-                if error.raw_os_error().is_some_and(|e| NO_HOST.contains(&e)) && self.dead() =>
+                if error.raw_os_error().is_some_and(|e| NO_HOST.contains(&e))
+                    && self.dies_within(Duration::from_secs(2)) =>
             {
                 Ok(false)
             }

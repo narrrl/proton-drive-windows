@@ -59,7 +59,7 @@ use windows::Win32::System::IO::CancelIoEx;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::identity::{Identity, MAX_LEN};
-use crate::local::{Local, LocalError, Refusal, below_root};
+use crate::local::{Local, LocalError, OnDisk, Refusal, below_root};
 use crate::pinning::{Pins, state};
 use crate::provider::Shown;
 use crate::remote::Change;
@@ -138,12 +138,16 @@ pub(crate) fn peek(path: &Path) -> windows::core::Result<Owned> {
     Ok(Owned(handle))
 }
 
-/// Whether the item at `path` is no placeholder.
-pub(crate) fn is_plain(path: &Path) -> bool {
-    matches!(
-        peek(path).and_then(|handle| placeholder_state(&handle)),
-        Ok(None)
-    )
+/// What folder is at `path`.
+pub(crate) fn folder_on_disk(path: &Path) -> OnDisk {
+    if !path.is_dir() {
+        return OnDisk::Nothing;
+    }
+    match peek(path).and_then(|handle| placeholder_state(&handle)) {
+        Ok(None) => OnDisk::New,
+        Ok(Some((_, Some(id)))) => OnDisk::Known(id.uid),
+        _ => OnDisk::Nothing,
+    }
 }
 
 /// The placeholder state of the open item: `None` for an item that is no

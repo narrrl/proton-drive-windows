@@ -60,6 +60,17 @@ impl Announced {
     }
 }
 
+/// What the disk has where the tree has no folder.
+#[derive(Clone, Debug)]
+pub enum OnDisk {
+    /// Nothing, or no folder.
+    Nothing,
+    /// A folder that is no placeholder: made here a moment ago.
+    New,
+    /// The placeholder of this folder.
+    Known(NodeUid),
+}
+
 /// Why a change from the sync root was refused or failed.
 #[derive(Debug)]
 pub enum LocalError<E> {
@@ -324,24 +335,29 @@ where
     }
 
     /// [`Local::folder_at`], for a folder Drive may not have been told of yet.
-    /// `is_new` says of the names of a folder whether it is on disk and no
-    /// placeholder, so made here a moment ago: it is told to Drive now.
+    /// `on_disk` says what the disk has under the names of a folder.
+    ///
+    /// One made here a moment ago is told to Drive now. One renamed while no
+    /// host ran is still under its old name in the tree until the scan comes to
+    /// it, and is known by its placeholder.
     pub fn folder_made_at(
         &self,
         names: &[String],
-        is_new: impl Fn(&[String]) -> bool,
+        on_disk: impl Fn(&[String]) -> OnDisk,
     ) -> Result<Identity, LocalError<E>> {
         let mut folder = self.folder_at(&[])?;
         for depth in 1..=names.len() {
             let path = &names[..depth];
             folder = match self.folder_at(path) {
-                Err(LocalError::Unknown) if is_new(path) => {
-                    match self.create_folder(&folder, &names[depth - 1]) {
+                Err(LocalError::Unknown) => match on_disk(path) {
+                    OnDisk::New => match self.create_folder(&folder, &names[depth - 1]) {
                         // The watch came to it at the same time.
                         Err(_) => self.folder_at(path)?,
                         made => made?,
-                    }
-                }
+                    },
+                    OnDisk::Known(uid) => self.identity(self.find(&uid)?.ino)?,
+                    OnDisk::Nothing => return Err(LocalError::Unknown),
+                },
                 known => known?,
             };
         }
@@ -742,10 +758,10 @@ mod tests {
         let a = r.item(&top, "a.txt");
         let names = ["new".to_string(), "inner".to_string()];
         assert!(matches!(
-            r.local.folder_made_at(&names, |_| false),
+            r.local.folder_made_at(&names, |_| OnDisk::Nothing),
             Err(LocalError::Unknown)
         ));
-        let inner = r.local.folder_made_at(&names, |_| true).unwrap();
+        let inner = r.local.folder_made_at(&names, |_| OnDisk::New).unwrap();
         r.local.rename(&a, &inner, "a.txt").unwrap();
         // The watch comes to the folders later, and makes no second ones.
         let new = r.local.create_folder(&top, "new").unwrap();
@@ -753,6 +769,24 @@ mod tests {
         assert_eq!(
             r.drained().get("new/inner/a.txt").cloned(),
             file_with(b"alpha")
+        );
+    }
+
+    /// Renamed while no host ran, a folder is under its old name in the tree
+    /// until the scan comes to it. Its placeholder says which one it is.
+    #[test]
+    fn a_folder_renamed_without_a_host_is_known_by_its_placeholder() {
+        let r = root();
+        let docs = r.item(&r.f.provider.root_identity(), "docs");
+        let names = ["papers".to_string()];
+        let found = r
+            .local
+            .folder_made_at(&names, |_| OnDisk::Known(docs.uid.clone()))
+            .unwrap();
+        assert_eq!(found.uid, docs.uid);
+        assert!(
+            !r.tree_names(&r.f.provider.root_identity())
+                .contains(&"papers".to_string())
         );
     }
 
