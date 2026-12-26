@@ -396,6 +396,10 @@ impl Run {
         let served = self.host.is_some();
         let (done, replaced) = self.made(&change)?;
         self.note(format!("{what} = {done:?}"));
+        if replaced {
+            // Seldom, and worth seeing in a run that passes too.
+            eprintln!("{what} waited for a dead host and ended with {done:?}");
+        }
         match done {
             Ok(()) => return Ok(true),
             Err(error)
