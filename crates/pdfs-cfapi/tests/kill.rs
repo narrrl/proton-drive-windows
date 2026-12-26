@@ -390,9 +390,10 @@ impl Run {
         /// `ERROR_CLOUD_FILE_REQUEST_CANCELED`,
         /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`,
         /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, `ERROR_INVALID_HANDLE` in the
-        /// moment it dies, and `ERROR_OPERATION_ABORTED` for a change the user
-        /// cancelled.
-        const NO_HOST: [i32; 7] = [362, 393, 398, 404, 426, 6, 995];
+        /// moment it dies, `ERROR_OPERATION_ABORTED` for a change the user
+        /// cancelled, and `ERROR_FLT_INVALID_NAME_REQUEST`, which Windows gave
+        /// a program three milliseconds after a kill.
+        const NO_HOST: [i32; 8] = [362, 393, 398, 404, 426, 6, 995, 0x801F_0005_u32 as i32];
         let served = self.host.is_some();
         let (done, replaced) = self.made(&change)?;
         self.note(format!("{what} = {done:?}"));

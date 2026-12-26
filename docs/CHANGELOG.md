@@ -94,7 +94,7 @@ those changes.
 - **A file open in a program when it is renamed on Drive goes where it belongs.** The host tried the first new name
   again and again, and moved the file back to it after the user had moved it on ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **The host can be killed at any moment.** Test runs that do so found crashes that lost a save, made a conflict
-  copy or left a file under its old name. The fixes in the shared crates are B384 to B401 there ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+  copy or left a file under its old name. The fixes in the shared crates are B384 to B412 there ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A rename made just as the host started could be undone on Drive,** while the folder on the PC kept the
   new name until the next start ([#22](https://github.com/narrrl/proton-drive-windows/pull/22)).
 - **Fixes from the Linux client for the upload queue.** They cover files that could end up empty, doubled or
