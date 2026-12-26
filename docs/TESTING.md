@@ -42,7 +42,8 @@ A kill may bring back what was deleted or moved just before it: Windows had not 
 It must never lose or change a file that was not deleted.
 
 A change Windows was asking the host about as it died is refused after up to a minute. The host may have
-noted it already, and then the next one goes through with it. The run repeats such a change, as a user would.
+noted it already, and then the next one makes it. The run repeats such a change with the next host, as a user
+would.
 
 ## Writing a sync root test
 

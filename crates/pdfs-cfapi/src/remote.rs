@@ -369,6 +369,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let parts = provider.parts();
         // Asked on both sides of the read: a change that gets through
         // meanwhile may not be in what Drive answers.
+        let place = placed(&parts.state(), uid);
         let before = parts.on_its_way(uid);
         let node = self
             .rt
@@ -396,7 +397,10 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         let queued = !node.is_folder() && ours.edit;
         let sealed_here = parts.sealed_here(&node);
         let mut st = parts.state();
-        if ours.rename
+        // A rename made here since the queue was asked has moved the entry
+        // already. Drive's older name would move the file back under the
+        // user's hands.
+        if (ours.rename || placed(&st, uid) != place)
             && let Some(entry) = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino))
         {
             node.name = entry.node.name.clone();
@@ -675,6 +679,12 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             dehydrate,
         })
     }
+}
+
+/// Where the tree has `uid`: its name and folder.
+fn placed(st: &State, uid: &NodeUid) -> Option<(String, Option<NodeUid>)> {
+    let entry = st.by_uid.get(uid).and_then(|ino| st.entries.get(ino))?;
+    Some((entry.node.name.clone(), entry.node.parent_uid.clone()))
 }
 
 #[cfg(test)]

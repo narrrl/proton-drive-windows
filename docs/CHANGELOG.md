@@ -79,6 +79,8 @@ those changes.
   was renamed as it was uploaded or another file took its place just before the host ended ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A file moved to another folder under a new name arrives there** when that folder has a file of the old name.
   It was tried again for ever ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file renamed twice in a row keeps the second name.** An older answer from Drive could give it the first
+  one back for a moment, and a program that used the new name did not find it ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **The host can be killed at any moment.** Test runs that do so found crashes that lost a save, made a conflict
   copy or left a file under its old name. The fixes in the shared crates are B384 to B400 there ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A rename made just as the host started could be undone on Drive,** while the folder on the PC kept the

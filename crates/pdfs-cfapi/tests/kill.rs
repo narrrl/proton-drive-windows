@@ -209,7 +209,14 @@ impl Run {
         }
         // The disk is the user's: a kill takes nothing from it, and what was
         // made here reads without a host. Only that is read. A deleted file
-        // the kill brought back is online-only.
+        // the kill brought back is online-only. So is, seldom, a file whose
+        // upload landed just as a host before this one was killed: the next
+        // one takes the new revision for another device's. Its content is on
+        // Drive, and compared at the end.
+        /// `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING` and
+        /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`.
+        const ONLINE_ONLY: [i32; 2] = [362, 404];
+        let mut online_only = Vec::new();
         for (path, content) in &self.model {
             let at = self.at(path);
             let disk = match content {
@@ -217,6 +224,10 @@ impl Run {
                 Some(_) => match retried(|| std::fs::read(&at)) {
                     Ok(bytes) => Some(Some(bytes)),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) if e.raw_os_error().is_some_and(|e| ONLINE_ONLY.contains(&e)) => {
+                        online_only.push(path.clone());
+                        continue;
+                    }
                     Err(e) => return Err(format!("no loss: {path} cannot be read: {e}")),
                 },
             };
@@ -227,6 +238,9 @@ impl Run {
                     shown(Some(content))
                 ));
             }
+        }
+        if !online_only.is_empty() {
+            self.note(format!("online-only: {online_only:?}"));
         }
         Ok(())
     }
@@ -362,20 +376,33 @@ impl Run {
         wanted.map(|(path, _)| path.clone()).collect()
     }
 
-    /// Make a change, and once more if the host died in it, as its user would.
-    /// The host may have taken it already, and then the next one goes through
-    /// with it. Returns whether it was made.
+    /// Make a change, and once more under a new host if this one died in it, as
+    /// its user would. The host may have noted the change before it died, and
+    /// then the next one makes it. Returns whether it was made.
     fn attempt(
         &mut self,
         what: String,
         mut change: impl FnMut() -> io::Result<()>,
     ) -> Result<bool, String> {
+        let served = self.host.is_some();
         let done = retried(&mut change);
         if self.done(what.clone(), done)? {
             return Ok(true);
         }
-        let done = retried(change);
-        self.done(format!("{what}, again"), done)
+        // Without a host none can have noted it: the user has what they had.
+        if !served {
+            return Ok(false);
+        }
+        self.start(0, Death::Never)?;
+        let again = format!("{what}, again");
+        match retried(change) {
+            // The new host was faster.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.note(format!("{again}: made already"));
+                Ok(true)
+            }
+            done => self.done(again, done),
+        }
     }
 
     /// Whether a change was made. One that Windows was asking the host about
