@@ -419,6 +419,17 @@ impl Provider<StandaloneHost> {
         host: StandaloneHost,
     ) -> Self {
         let writes = WriteState::default();
+        // What an earlier run deleted and Drive still has. Without it a new
+        // file of the same name took that node for its own, and the trash took
+        // the new content along.
+        match db.pending_ops() {
+            Ok(ops) => ops
+                .iter()
+                .filter(|op| op.kind == OP_TRASH)
+                .filter_map(|op| parse_uid(&op.uid))
+                .for_each(|uid| writes.hide(&uid)),
+            Err(error) => warn!(%error, "reading what is still to be deleted failed"),
+        }
         let parts = Parts {
             tree: Arc::new(Ranked::new(
                 Rank::State,
@@ -579,6 +590,9 @@ mod tests {
             parts.cache.clone(),
             f.rt.handle().clone(),
         );
+        // The queue passes over the node of a file deleted here when a new one
+        // takes its name.
+        assert!(next.parts().writes.is_hidden(&a.identity.uid));
         next.restore();
         let shown = next.shown().remove(0).items;
         let mut names: Vec<&str> = shown.values().map(|item| item.name.as_str()).collect();
