@@ -174,19 +174,19 @@ jobs:
           if (-not (Select-String -Path uninstall.log -Pattern 'Doing action: UnregisterRoot' -Quiet)) { throw 'the uninstall did not unregister the sync root' }
           exit 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pdfs-host-msi-${{ matrix.arch }}
           path: target/pdfs-host-${{ matrix.arch }}.msi
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pdfs-host-portable-${{ matrix.arch }}
           path: target/pdfs-host-portable-${{ matrix.arch }}.zip
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: sign-in-window-${{ matrix.arch }}
