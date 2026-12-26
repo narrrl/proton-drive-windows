@@ -137,7 +137,11 @@ version together, so a new MSI replaces the old one. A component that holds a fi
    say.
 2. Start the **Release** workflow by hand on the branch. It does everything except publish.
 3. After the merge, tag the commit on `main` as `v<version>` and push the tag. The workflow checks that
-   the tag, `Cargo.toml` and the changelog agree, runs the whole CI, and publishes the installer, the
-   portable zip, `SHA256SUMS` and a build attestation.
+   the tag, `Cargo.toml` and the changelog agree, runs the whole CI, and publishes the installer and the
+   portable zip with `SHA256SUMS`, an SBOM and a build attestation. Then it downloads the release and
+   verifies every file. These steps are shared by the apps and live in
+   [proton-rs](https://github.com/narrrl/proton-rs/tree/main/.github/actions).
+
+To check a file of a release, run `gh attestation verify <file> --repo narrrl/proton-drive-windows`.
 
 The files are not signed: that needs a code-signing certificate.
