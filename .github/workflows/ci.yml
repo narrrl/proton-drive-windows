@@ -71,7 +71,7 @@ jobs:
       - name: Tests
         timeout-minutes: 15
         env:
-          PDFS_SIM_SEED: ${{ matrix.arch == 'x64' && '31-90' || '121-180' }}
+          PDFS_SIM_SEED: ${{ matrix.arch == 'x64' && '181-250' || '251-320' }}
         run: cargo test --workspace --locked --all-features -- --nocapture
 
       # With no session stored, the host says how to sign in. This reads
