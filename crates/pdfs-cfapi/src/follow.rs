@@ -192,6 +192,7 @@ pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> 
         return Ok(());
     }
     match change {
+        Change::Create { item, .. } if gone(parts, &item.identity.uid) => Ok(()),
         Change::Create { folder, item } => create(&at(root, folder), item),
         Change::Refresh {
             path,
@@ -201,8 +202,9 @@ pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> 
         } => {
             let target = at(root, path);
             if std::fs::symlink_metadata(&target).is_err() {
-                // Windows announced a rename and has yet to do it.
-                if parts.on_its_way(&identity.uid).rename {
+                // Windows announced a rename and has yet to do it, or the item
+                // was deleted here just now.
+                if parts.on_its_way(&identity.uid).rename || gone(parts, &identity.uid) {
                     return Ok(());
                 }
                 // Drive refused the name it has here, and it landed under
@@ -239,6 +241,13 @@ pub fn apply(root: &Path, parts: &Parts, change: &Change) -> Result<(), String> 
         }
         Change::Remove { path, .. } => remove(&at(root, path)),
     }
+}
+
+/// Whether the item `uid` was deleted here, or has left the tree. Made again
+/// from what Drive said of it before, it was a file nothing knows: what was
+/// written to it was not taken, and it could not be renamed.
+fn gone(parts: &Parts, uid: &NodeUid) -> bool {
+    parts.on_its_way(uid).trash || !parts.state().by_uid.contains_key(uid)
 }
 
 /// Make sure that moving `from` to `to` replaces nothing Drive does not have.

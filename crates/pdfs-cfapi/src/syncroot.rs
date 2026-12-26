@@ -32,6 +32,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -127,6 +128,10 @@ pub fn unregister(path: &Path) -> windows::core::Result<()> {
     unsafe { CfUnregisterSyncRoot(PCWSTR(path.as_ptr())) }
 }
 
+/// How long a delete or a rename waits for the first scan. Windows itself waits
+/// a minute for the answer.
+const SCAN_WAIT: Duration = Duration::from_secs(15);
+
 /// What every callback reaches through `CallbackContext`.
 struct Context<H, L> {
     provider: Arc<Provider<H>>,
@@ -139,11 +144,23 @@ struct Context<H, L> {
     cancelled: Mutex<HashSet<i64>>,
     /// How many cancels have come, for tests and diagnostics.
     cancels: AtomicU64,
+    /// Set once the first scan is through.
+    scanned: Arc<AtomicBool>,
 }
 
 impl<H, L> Context<H, L> {
     fn take_cancel(&self, transfer: i64) -> bool {
         self.cancelled.lock().remove(&transfer)
+    }
+
+    /// Wait for the first scan, for a while. Until then the tree has items
+    /// where they were before this start. A file renamed over the old place of
+    /// another then trashed that one, which was elsewhere on disk by now.
+    fn wait_scanned(&self) {
+        let started = Instant::now();
+        while !self.scanned.load(Ordering::SeqCst) && started.elapsed() < SCAN_WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -278,6 +295,7 @@ where
         root,
         cancelled: Mutex::new(HashSet::new()),
         cancels: AtomicU64::new(0),
+        scanned: watch.scanned(),
     }));
     // SAFETY: the table and the context live as long as the connection.
     let key = unsafe {
@@ -599,6 +617,7 @@ unsafe extern "system" fn on_notify_delete<H: ReadsHost + ListingsHost, L: Chang
     let status = match unsafe { identity_of(info) } {
         Some(id) => {
             tracing::debug!(uid = %id.uid, "NOTIFY_DELETE");
+            context.wait_scanned();
             change_status(
                 "delete",
                 catch_unwind(AssertUnwindSafe(|| context.local.delete(&id))),
@@ -628,6 +647,7 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
         // Moved out of the root: it leaves Drive, as with a delete.
         Some(id) if !in_scope => {
             tracing::debug!(uid = %id.uid, target, "NOTIFY_RENAME out of the root");
+            context.wait_scanned();
             change_status(
                 "move out of the root",
                 catch_unwind(AssertUnwindSafe(|| context.local.delete(&id))),
@@ -635,6 +655,7 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
         }
         Some(id) => {
             tracing::debug!(uid = %id.uid, target, "NOTIFY_RENAME");
+            context.wait_scanned();
             change_status(
                 "rename",
                 catch_unwind(AssertUnwindSafe(|| {
@@ -652,7 +673,12 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
                     if let Some(from) = source.and_then(|path| below_root(&context.root, &path)) {
                         context.local.announce(&id, from);
                     }
-                    context.local.rename(&id, &to, &name)
+                    match context.local.rename(&id, &to, &name) {
+                        // Drive has nothing to rename. If the file holds
+                        // anything of its own, the watch makes it a new one.
+                        Err(LocalError::Unknown) if context.local.is_gone(&id.uid) => Ok(()),
+                        outcome => outcome,
+                    }
                 })),
             )
         }

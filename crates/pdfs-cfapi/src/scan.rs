@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use pdfs_store::db::Db;
+use pdfs_vfs::names::Platform;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
 use tracing::warn;
 
@@ -104,6 +105,21 @@ pub enum Step {
     Show(Change),
 }
 
+impl Look {
+    /// Whether something was seen at `path`.
+    fn has(&self, path: &[String]) -> bool {
+        let same = |a: &String, b: &String| a.to_lowercase() == b.to_lowercase();
+        self.seen.iter().any(|seen| {
+            seen.path.len() == path.len() && seen.path.iter().zip(path).all(|(a, b)| same(a, b))
+        })
+    }
+}
+
+/// Whether two names on disk are of one name on Drive.
+fn same_on_drive(a: &str, b: &str) -> bool {
+    Platform::Windows.decode(a) == Platform::Windows.decode(b)
+}
+
 struct Place<'a> {
     folder: &'a Shown,
     item: &'a Placeholder,
@@ -166,7 +182,20 @@ pub fn plan(shown: &[Shown], look: &Look, behind: Behind) -> Vec<Step> {
             continue;
         };
         if place.folder.uid != seen.folder || place.item.name != *name {
-            if *in_sync && behind != Behind::Nothing {
+            if place.folder.uid == seen.folder && same_on_drive(name, &place.item.name) {
+                // Shown under a stand-in name while another item had its own:
+                // the user renamed nothing.
+                let mut to = seen.path.clone();
+                to.pop();
+                to.push(place.item.name.clone());
+                if !look.has(&to) {
+                    moves.push(Step::Show(Change::Move {
+                        uid: id.uid.clone(),
+                        from: seen.path.clone(),
+                        to,
+                    }));
+                }
+            } else if *in_sync && behind != Behind::Nothing {
                 if let Some(folder) = look.read.get(&place.folder.uid) {
                     let mut to = folder.clone();
                     to.push(place.item.name.clone());
@@ -177,13 +206,14 @@ pub fn plan(shown: &[Shown], look: &Look, behind: Behind) -> Vec<Step> {
                     }));
                 }
                 continue;
+            } else {
+                renames.push_back(Renamed {
+                    id: id.clone(),
+                    from: slot(&place.folder.uid, &place.item.name),
+                    to: slot(&seen.folder, name),
+                    name: name.clone(),
+                });
             }
-            renames.push_back(Renamed {
-                id: id.clone(),
-                from: slot(&place.folder.uid, &place.item.name),
-                to: slot(&seen.folder, name),
-                name: name.clone(),
-            });
         }
         if seen.is_dir {
             continue;
@@ -441,6 +471,27 @@ mod tests {
         let mut b = both();
         b.at("a.txt").state = State::New;
         assert_eq!(b.plan(Behind::Nothing), ["settle a.txt"]);
+    }
+
+    /// Two items had one name, and one was shown with a tag. Once it has the
+    /// name to itself it is shown under it, and Drive is told of no rename.
+    #[test]
+    fn a_name_for_the_time_of_a_clash_is_taken_back() {
+        for behind in [Behind::Nothing, Behind::Disk] {
+            let mut b = both();
+            b.rename("a.txt", "a‛~07f3e6d9.txt", true);
+            assert_eq!(b.plan(behind), ["move a‛~07f3e6d9.txt to a.txt"]);
+        }
+        let mut b = both();
+        b.rename("a.txt", "a‛~07f3e6d9.txt", true);
+        let folder = b.folder("");
+        b.look.seen.push(Seen {
+            path: vec!["A.txt".into()],
+            folder,
+            is_dir: false,
+            state: State::New,
+        });
+        assert_eq!(b.plan(Behind::Nothing), ["settle A.txt"]);
     }
 
     #[test]

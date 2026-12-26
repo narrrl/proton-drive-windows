@@ -86,6 +86,13 @@ those changes.
   ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A file renamed over a file just written keeps its content.** Drive could get the bytes of the file it
   replaced ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file deleted as Drive reported a change of it no longer comes back.** What was saved under its name after
+  that did not reach Drive, and the file could not be renamed ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **An edit to a file Drive no longer has is uploaded as a new file.** It stayed on the PC only ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file renamed as the host starts no longer deletes another one on Drive** that had the name before and was
+  renamed while no host ran ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file open in a program when it is renamed on Drive goes where it belongs.** The host tried the first new name
+  again and again, and moved the file back to it after the user had moved it on ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **The host can be killed at any moment.** Test runs that do so found crashes that lost a save, made a conflict
   copy or left a file under its old name. The fixes in the shared crates are B384 to B401 there ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A rename made just as the host started could be undone on Drive,** while the folder on the PC kept the

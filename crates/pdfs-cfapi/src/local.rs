@@ -24,13 +24,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use pdfs_drive::{node_revision_id, node_size};
+use pdfs_drive::{node_revision_id, node_size, parse_uid};
 use pdfs_vfs::files::{FileError, Files, FilesHost, LocalBase};
 use pdfs_vfs::names::Platform;
 use pdfs_vfs::namespace::{Namespace, NamespaceError, NamespaceHost, RenameFlags};
 use proton_drive_rs::Node;
 use proton_drive_rs::proton_sdk::ids::NodeUid;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::identity::Identity;
 use crate::provider::{Parts, kids};
@@ -56,7 +56,14 @@ struct Announced {
     since: Option<Instant>,
     /// Where on disk each item was when its rename was announced.
     from: HashMap<NodeUid, (Instant, Vec<String>)>,
+    /// The same of an earlier run, until the first scan has looked at them.
+    left: Vec<(String, Vec<String>)>,
 }
+
+/// The `sync_state` key of the renames announced last, and where the items
+/// were: a rename the host was killed in never comes, and Windows does not ask
+/// the next one about it.
+const ANNOUNCED_KEY: &str = "cfapi_announced";
 
 impl Announced {
     fn forget_old(&mut self) {
@@ -211,6 +218,14 @@ where
     /// The local side over `parts`, the tree and store a [`crate::Provider`]
     /// fills, with `host` behind both services.
     pub fn new(parts: Parts, host: H) -> Self {
+        let left = match parts.db.state_str(ANNOUNCED_KEY) {
+            Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                warn!(%error, "the renames an earlier run was asked about cannot be read");
+                Vec::new()
+            }
+        };
         Local {
             files: Files::new(
                 parts.tree.clone(),
@@ -226,7 +241,10 @@ where
                 host,
             ),
             parts,
-            announced: Mutex::default(),
+            announced: Mutex::new(Announced {
+                left,
+                ..Announced::default()
+            }),
         }
     }
 
@@ -513,6 +531,72 @@ where
         announced
             .from
             .insert(id.uid.clone(), (Instant::now(), from));
+        self.store_announced(&announced);
+    }
+
+    fn store_announced(&self, announced: &Announced) {
+        let now = announced.from.iter();
+        let mut all: Vec<_> = now
+            .map(|(uid, (_, from))| (uid.to_string(), from.clone()))
+            .collect();
+        all.extend(announced.left.iter().cloned());
+        let json = serde_json::to_string(&all).expect("names are JSON");
+        if let Err(error) = self.parts.db.set_state_str(ANNOUNCED_KEY, &json) {
+            warn!(%error, "the store took no note of a rename");
+        }
+    }
+
+    /// Take back the renames an earlier run was asked about and that never
+    /// reached the disk: it was killed before it could answer. `may_be_at`
+    /// says whether the item can be at a path, `is_at` that it is.
+    ///
+    /// Left in the tree, such a rename was done on Drive. The file it was to
+    /// replace, still on disk, landed beside it as a conflict copy.
+    pub fn take_back_left(
+        &self,
+        may_be_at: impl Fn(&[String], &NodeUid) -> bool,
+        is_at: impl Fn(&[String], &NodeUid) -> bool,
+    ) {
+        let left = self.announced.lock().left.clone();
+        if left.is_empty() {
+            return;
+        }
+        let Ok(root) = self.folder_at(&[]).and_then(|root| self.find(&root.uid)) else {
+            return;
+        };
+        for (uid, from) in left {
+            let Some(uid) = parse_uid(&uid).map(|uid| self.known_as(&uid)) else {
+                continue;
+            };
+            let to = {
+                let st = self.parts.state();
+                (st.by_uid.get(&uid)).and_then(|ino| crate::remote::local_path(&st, root.ino, *ino))
+            };
+            let hangs =
+                to.is_some_and(|to| to != from && !is_at(&to, &uid) && may_be_at(&from, &uid));
+            if hangs && let Some((name, folder)) = from.split_last() {
+                debug!(%uid, ?from, "a rename the last run was asked about never came");
+                let taken = self
+                    .folder_at(folder)
+                    .and_then(|folder| self.rename_into(&uid, &folder.uid, name));
+                if let Err(error) = taken {
+                    warn!(%uid, ?error, "a rename that never came could not be taken back");
+                }
+            }
+        }
+        let mut announced = self.announced.lock();
+        announced.left.clear();
+        self.store_announced(&announced);
+    }
+
+    /// Whether Drive's item `uid` is gone, as far as the store knows.
+    pub fn is_gone(&self, uid: &NodeUid) -> bool {
+        let uid = self.known_as(uid);
+        !self.parts.state().by_uid.contains_key(&uid)
+            && match self.parts.db.node_by_uid(&uid.to_string()) {
+                Ok(node) => node.is_none_or(|node| node.trashed),
+                Err(_) => false,
+            }
     }
 
     /// Whether the rename that gave the item `uid` its place in the tree has
@@ -790,6 +874,34 @@ mod tests {
         assert_eq!(r.local.being_renamed(), HashSet::from([a.uid]));
         r.local.scanning(false);
         assert!(r.local.being_renamed().is_empty());
+    }
+
+    /// The host was killed as Windows asked it about a rename. That one never
+    /// comes, and the next host has to put the tree right.
+    #[test]
+    fn a_rename_the_last_run_did_not_answer_is_taken_back() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let (hangs, done) = (r.item(&top, "a.txt"), r.item(&top, "big.bin"));
+        for (id, from, to) in [
+            (&hangs, "a.txt", "new.txt"),
+            (&done, "big.bin", "moved.bin"),
+        ] {
+            r.local.announce(id, vec![from.to_string()]);
+            r.local.rename(id, &top, to).unwrap();
+        }
+        let next = Local::new(r.f.provider.parts().clone(), r.host.clone());
+        let disk = [("a.txt", &hangs.uid), ("moved.bin", &done.uid)];
+        let is_at = |at: &[String], uid: &NodeUid| {
+            disk.iter()
+                .any(|(name, there)| at == [name.to_string()] && *there == uid)
+        };
+        next.take_back_left(is_at, is_at);
+        let name = |id: &Identity| next.find(&id.uid).unwrap().name;
+        assert_eq!(name(&hangs), "a.txt");
+        assert_eq!(name(&done), "moved.bin");
+        let after = Local::new(r.f.provider.parts().clone(), r.host.clone());
+        assert!(after.announced.lock().left.is_empty(), "looked at once");
     }
 
     /// Windows asks before it renames a file over another, and the watch can

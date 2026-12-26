@@ -328,6 +328,24 @@ impl<L: ChangeHost> Settler<L> {
             Some((false, Some(id))) => {
                 debug!(path = %path.display(), uid = %id.uid, "a hydrated file changed");
                 match local.commit(&id, path) {
+                    // Deleted on Drive, or replaced by a rename the tree got
+                    // wrong: what is in it is a new file's.
+                    Err(LocalError::Unknown) if local.is_gone(&id.uid) => {
+                        let parent = match local.folder_at(&names) {
+                            Ok(parent) => parent,
+                            Err(error) => return refused(error, path),
+                        };
+                        debug!(path = %path.display(), "Drive does not have the file any more; it is a new one");
+                        let made =
+                            local.take_file(&parent, &name, path, |at, uid| self.is_at(at, uid));
+                        match made {
+                            Ok(id) => {
+                                mark_in_sync(&handle, &id, path);
+                                Settled::Done
+                            }
+                            Err(error) => refused(error, path),
+                        }
+                    }
                     Ok(()) => {
                         let id = Identity {
                             size: metadata.len(),
@@ -348,12 +366,7 @@ impl<L: ChangeHost> Settler<L> {
                 let made = if metadata.is_dir() {
                     local.create_folder(&parent, &name)
                 } else {
-                    local.take_file(&parent, &name, path, |at, uid| {
-                        matches!(
-                            self.state_at(&self.at(at)),
-                            State::Held { id, .. } if id.uid == *uid
-                        )
-                    })
+                    local.take_file(&parent, &name, path, |at, uid| self.is_at(at, uid))
                 };
                 match made {
                     Ok(id) => {
@@ -415,6 +428,11 @@ impl<L: ChangeHost> Settler<L> {
                 State::Foreign
             }
         }
+    }
+
+    /// Whether the placeholder of `uid` is at `names`.
+    fn is_at(&self, names: &[String], uid: &NodeUid) -> bool {
+        matches!(self.state_at(&self.at(names)), State::Held { id, .. } if id.uid == *uid)
     }
 
     fn at(&self, names: &[String]) -> PathBuf {
@@ -502,6 +520,19 @@ impl<L: ChangeHost> Settler<L> {
         let started = Instant::now();
         let base = PathBuf::from(&self.root);
         let mut behind = scan::behind(self.local.db());
+        self.local.take_back_left(
+            |at, uid| {
+                let path = self.at(at);
+                std::fs::symlink_metadata(&path).is_ok()
+                    && match self.state_at(&path) {
+                        State::Held { id, .. } => id.uid == *uid,
+                        // Windows holds on to the item, and says nothing of it.
+                        State::Foreign => true,
+                        State::New => false,
+                    }
+            },
+            |at, uid| self.is_at(at, uid),
+        );
         // Each round goes one folder deeper at the least, or ends.
         for _ in 0..SCAN_ROUNDS {
             self.local.scanning(true);

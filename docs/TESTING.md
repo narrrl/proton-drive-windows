@@ -43,8 +43,8 @@ It must never lose or change a file that was not deleted.
 
 A program whose change Windows was asking the host about as it died can wait without an end, for a delete or a
 rename, and the next host does not free it. The run starts that host while the program still waits, and cancels the
-change ten seconds after the kill, as a user would. The dead host may have noted the change already, and then the next
-one makes it. A change that is refused or cancelled is made again.
+change ten seconds after the kill, as a user would. The dead host may have noted the change already. The next one takes a
+rename back that did not reach the disk, and makes a delete. A change that is refused or cancelled is made again.
 
 ## Writing a sync root test
 

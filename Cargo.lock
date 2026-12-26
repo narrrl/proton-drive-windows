@@ -2461,6 +2461,7 @@ dependencies = [
  "pdfs-store",
  "pdfs-vfs",
  "proton-drive-rs",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

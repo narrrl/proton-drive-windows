@@ -258,6 +258,7 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
         apply: &mut dyn FnMut(&Change) -> Result<(), String>,
     ) -> Result<usize, RemoteError> {
         let mut applied = 0;
+        self.replace_unfinished();
         self.finish(apply, &mut applied)?;
         let outcome = self.apply_events(apply, &mut applied);
         // Only now that what the events changed is in the database too, and
@@ -280,6 +281,41 @@ impl<H: ReadsHost + ListingsHost> Remote<H> {
             }
         }
         outcome.map(|()| applied)
+    }
+
+    /// Give what the last poll left the places the tree has now. The items
+    /// may have been renamed since, and one that shared its name with another
+    /// may have it to itself: shown at the place of then, a file went back
+    /// from where the user had put it.
+    fn replace_unfinished(&mut self) {
+        let Some((_, changes)) = &mut self.unfinished else {
+            return;
+        };
+        let st = self.provider.parts().state();
+        let root = st.by_uid[self.provider.root()];
+        let place = |uid: &NodeUid| local_path(&st, root, *st.by_uid.get(uid)?);
+        for change in changes {
+            match change {
+                Change::Create { folder, item } => {
+                    if let Some(mut now) = place(&item.identity.uid)
+                        && let Some(name) = now.pop()
+                    {
+                        (*folder, item.name) = (now, name);
+                    }
+                }
+                Change::Refresh { path, identity, .. } => {
+                    if let Some(now) = place(&identity.uid) {
+                        *path = now;
+                    }
+                }
+                Change::Move { uid, to, .. } => {
+                    if let Some(now) = place(uid) {
+                        *to = now;
+                    }
+                }
+                Change::Remove { .. } => {}
+            }
+        }
     }
 
     /// Apply what is left of the event the last poll stopped at.
@@ -1284,6 +1320,32 @@ mod tests {
             RefreshAction::Update,
             "a folder holds no bytes"
         );
+    }
+
+    /// Windows could not move a file yet, and the user moved it meanwhile. The
+    /// next try took it to the place it was meant for first.
+    #[test]
+    fn a_change_tried_again_goes_where_the_item_is_now() {
+        let mut r = root();
+        let host = r.f.drive_host();
+        let local = Local::new(r.f.provider.parts().clone(), host.clone());
+        let top = r.f.provider.root_identity();
+        let listed = r.f.provider.placeholders(r.f.provider.root()).unwrap();
+        let mut items = listed.items.iter();
+        let id = items.find(|p| p.name == "a.txt").unwrap().identity.clone();
+        r.f.drive.device().rename("a.txt", "theirs.txt");
+        r.remote
+            .poll(&mut |_| Err("the file is open".into()))
+            .unwrap_err();
+        local.rename(&id, &top, "mine.txt").unwrap();
+        let changes = r.poll();
+        assert!(!changes.is_empty());
+        for change in &changes {
+            let (Change::Move { to: at, .. } | Change::Refresh { path: at, .. }) = change else {
+                panic!("{change:?}");
+            };
+            assert_eq!(*at, path(&["mine.txt"]), "{change:?}");
+        }
     }
 
     #[test]
