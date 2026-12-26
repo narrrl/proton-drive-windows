@@ -63,6 +63,8 @@ those changes.
 
 ### Changed
 
+- **Downloads take less processor time,** and a folder with many files opens their details on all
+  processor cores (proton-sdk 0.19.2).
 - **The host stays when it cannot serve the folder,** says why, and tries again each minute. It used to
   end, with the reason only in the log ([#13](https://github.com/narrrl/proton-drive-windows/pull/13)).
 
