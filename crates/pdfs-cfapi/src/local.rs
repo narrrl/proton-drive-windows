@@ -208,6 +208,12 @@ pub struct Local<H> {
     files: Files<H>,
     namespace: Namespace<H>,
     announced: Mutex<Announced>,
+    /// Held from the look at a name to the change of it. The Linux kernel lets
+    /// one change at a time into a folder, and the namespace service counts on
+    /// that; Windows asks about a rename while the watch takes a new file. With
+    /// both let in, the tree had two files of one name, and one of them got a
+    /// conflict name on Drive.
+    names: Mutex<()>,
 }
 
 impl<H, E> Local<H>
@@ -245,6 +251,7 @@ where
                 left,
                 ..Announced::default()
             }),
+            names: Mutex::default(),
         }
     }
 
@@ -392,6 +399,7 @@ where
     /// The placeholder `id` is being deleted: trash its node. A folder must
     /// be empty, as Cloud Files deletes a folder's contents first.
     pub fn delete(&self, id: &Identity) -> Result<(), LocalError<E>> {
+        let _names = self.names.lock();
         let found = self.find(&id.uid)?;
         debug!(uid = %id.uid, name = found.name, "delete from the sync root");
         if found.is_dir {
@@ -438,6 +446,17 @@ where
 
     /// [`Local::rename`] by uids alone.
     pub fn rename_into(
+        &self,
+        uid: &NodeUid,
+        to: &NodeUid,
+        local_name: &str,
+    ) -> Result<(), LocalError<E>> {
+        let _names = self.names.lock();
+        self.rename_locked(uid, to, local_name)
+    }
+
+    /// [`Local::rename_into`], for a caller that holds `names`.
+    fn rename_locked(
         &self,
         uid: &NodeUid,
         to: &NodeUid,
@@ -497,6 +516,7 @@ where
         parent: &Identity,
         local_name: &str,
     ) -> Result<Identity, LocalError<E>> {
+        let _names = self.names.lock();
         let parent = self.find(&parent.uid)?.ino;
         if let Some(known) = self.named(parent, local_name, true) {
             return self.identity(known);
@@ -601,7 +621,7 @@ where
 
     /// Whether the rename that gave the item `uid` its place in the tree has
     /// not reached the disk: `is_at` says that the item is at a path. One that
-    /// never came is taken back.
+    /// never came is taken back. The caller holds `names`.
     fn is_ahead(&self, uid: &NodeUid, is_at: impl Fn(&[String], &NodeUid) -> bool) -> bool {
         let from: Vec<(NodeUid, Vec<String>)> = {
             let announced = self.announced.lock();
@@ -618,7 +638,7 @@ where
         if !self.being_renamed().contains(uid)
             && let Some((name, folder)) = path.split_last()
             && let Ok(folder) = self.folder_at(folder)
-            && let Err(error) = self.rename_into(uid, &folder.uid, name)
+            && let Err(error) = self.rename_locked(uid, &folder.uid, name)
         {
             debug!(%uid, ?error, "a rename that never came could not be taken back");
         }
@@ -639,6 +659,7 @@ where
         source: &Path,
         is_at: impl Fn(&[String], &NodeUid) -> bool,
     ) -> Result<Identity, LocalError<E>> {
+        let names = self.names.lock();
         let parent = self.find(&parent.uid)?.ino;
         if let Some(known) = self.named(parent, local_name, false) {
             let base = self.identity(known)?;
@@ -646,6 +667,7 @@ where
                 debug!(uid = %base.uid, name = local_name, "a rename over the file is under way");
                 return Err(LocalError::Namespace(NamespaceError::Busy));
             }
+            drop(names);
             debug!(uid = %base.uid, name = local_name, "a file was replaced on disk");
             self.commit(&base, source)?;
             return self.identity(known);
@@ -653,11 +675,12 @@ where
         let made = self
             .namespace
             .create(parent, &Platform::Windows.decode(local_name))?;
+        drop(names);
         // The create opens the new file for writing, as `open(O_CREAT)` does.
         // Closed with nothing written, it commits nothing.
         self.files.release(made.ino, made.fh)?;
         let empty = identity_of(&made.node);
-        self.files.commit_whole_file(
+        let taken = self.files.commit_whole_file(
             made.ino,
             source,
             LocalBase {
@@ -665,7 +688,20 @@ where
                 size: empty.size,
                 revision_id: empty.revision,
             },
-        )?;
+        );
+        // A rename over the file, or its delete, came in between. What is on
+        // disk after that is looked at again.
+        let entry = self
+            .parts
+            .state()
+            .entries
+            .get(&made.ino)
+            .map(|e| e.unlinked);
+        if entry.unwrap_or(true) {
+            debug!(name = local_name, "a new file was replaced as it was taken");
+            return Err(LocalError::Namespace(NamespaceError::Busy));
+        }
+        taken?;
         self.identity(made.ino)
     }
 }
@@ -902,6 +938,37 @@ mod tests {
         assert_eq!(name(&done), "moved.bin");
         let after = Local::new(r.f.provider.parts().clone(), r.host.clone());
         assert!(after.announced.lock().left.is_empty(), "looked at once");
+    }
+
+    /// Windows asks about a rename over a file while the watch takes that file
+    /// as a new one. Whoever is first, one file has the name afterwards.
+    #[test]
+    fn a_rename_and_a_new_file_of_one_name_leave_one_file() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        r.listed(&top);
+        let source = r.f.dir.0.join("source");
+        std::fs::write(&source, b"new here").unwrap();
+        for round in 0..300 {
+            let name = format!("{round}.txt");
+            let moved = r
+                .local
+                .create_file(&top, &format!("{round}.old"), &source)
+                .unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    r.local.rename(&moved, &top, &name).unwrap();
+                });
+                start.wait();
+                // Busy, if the rename replaced it at once.
+                let _ = r.local.create_file(&top, &name, &source);
+            });
+            let mut names = r.tree_names(&top);
+            names.retain(|n| n.starts_with(&format!("{round}.")));
+            assert_eq!(names, [name], "round {round}");
+        }
     }
 
     /// Windows asks before it renames a file over another, and the watch can
