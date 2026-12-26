@@ -383,49 +383,69 @@ impl Run {
     fn attempt(
         &mut self,
         what: String,
-        mut change: impl FnMut() -> io::Result<()>,
+        change: impl Fn() -> io::Result<()> + Sync,
     ) -> Result<bool, String> {
+        /// `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING`,
+        /// `ERROR_CLOUD_FILE_REQUEST_ABORTED`,
+        /// `ERROR_CLOUD_FILE_REQUEST_CANCELED`,
+        /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`,
+        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, and `ERROR_INVALID_HANDLE` in
+        /// the moment it dies.
+        const NO_HOST: [i32; 6] = [362, 393, 398, 404, 426, 6];
         let served = self.host.is_some();
-        let done = retried(&mut change);
-        if self.done(what.clone(), done)? {
-            return Ok(true);
+        let (done, replaced) = self.made(&change)?;
+        self.note(format!("{what} = {done:?}"));
+        match done {
+            Ok(()) => return Ok(true),
+            Err(error)
+                if error.raw_os_error().is_some_and(|e| NO_HOST.contains(&e))
+                    && (replaced || self.dies_within(Duration::from_secs(2))) => {}
+            Err(error) => return Err(format!("the folder refuses: {what}: {error}")),
         }
         // Without a host none can have noted it: the user has what they had.
         if !served {
             return Ok(false);
         }
-        self.start(0, Death::Never)?;
-        let again = format!("{what}, again");
+        if !replaced {
+            self.start(0, Death::Never)?;
+        }
         match retried(change) {
+            Ok(()) => self.note(format!("{what}, again = Ok(())")),
             // The new host was faster.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.note(format!("{again}: made already"));
-                Ok(true)
+                self.note(format!("{what}, again: made already"));
             }
-            done => self.done(again, done),
+            Err(error) => return Err(format!("the folder refuses: {what}, again: {error}")),
         }
+        Ok(true)
     }
 
-    /// Whether a change was made. One that Windows was asking the host about
-    /// as the host died is refused, after a minute at most, and so is one of
-    /// an online-only file without a host. The user has what they had then.
-    fn done(&mut self, what: String, done: io::Result<()>) -> Result<bool, String> {
-        /// `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING`,
-        /// `ERROR_CLOUD_FILE_PROVIDER_TERMINATED`,
-        /// `ERROR_CLOUD_FILE_REQUEST_TIMEOUT`, and `ERROR_INVALID_HANDLE` in
-        /// the moment it dies.
-        const NO_HOST: [i32; 4] = [362, 404, 426, 6];
-        self.note(format!("{what} = {done:?}"));
-        match done {
-            Ok(()) => Ok(true),
-            Err(error)
-                if error.raw_os_error().is_some_and(|e| NO_HOST.contains(&e))
-                    && self.dies_within(Duration::from_secs(2)) =>
-            {
-                Ok(false)
+    /// Make a change. If the host dies and the change goes on waiting for it,
+    /// start the next one, as Windows does not give up on a delete by itself.
+    /// Also returns whether it did.
+    fn made(
+        &mut self,
+        change: &(impl Fn() -> io::Result<()> + Sync),
+    ) -> Result<(io::Result<()>, bool), String> {
+        let served = self.host.is_some();
+        std::thread::scope(|scope| {
+            let program = scope.spawn(|| retried(change));
+            let mut gone = None;
+            let mut replaced = false;
+            while !program.is_finished() {
+                if served && !replaced && self.dead() {
+                    let since: Instant = *gone.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(3) {
+                        self.note("a program still waits for the dead host".into());
+                        self.start(0, Death::Never)?;
+                        replaced = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            Err(error) => Err(format!("the folder refuses: {what}: {error}")),
-        }
+            let done = program.join().map_err(|_| "a change panicked")?;
+            Ok((done, replaced))
+        })
     }
 
     /// Wait until the folder and Drive agree and stay so, then compare them
@@ -521,7 +541,7 @@ fn shown(content: Option<&Option<Vec<u8>>>) -> String {
 
 /// Do `call` again while the host or the system has the file open, as a
 /// program or its user would.
-fn retried<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn retried<T>(call: impl Fn() -> io::Result<T>) -> io::Result<T> {
     /// `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`.
     const IN_USE: [i32; 3] = [5, 32, 33];
     let deadline = Instant::now() + Duration::from_secs(15);
