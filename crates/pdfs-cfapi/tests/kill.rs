@@ -142,6 +142,7 @@ impl Run {
             .stderr(log)
             .spawn()
             .map_err(|e| format!("the host did not start: {e}"))?;
+        let _ = std::fs::write(self.dir.0.join("host.pid"), host.id().to_string());
         self.host = Some(host);
         let deadline = Instant::now() + START;
         while !ready.exists() {
@@ -589,8 +590,9 @@ fn run(seed: u64) -> Result<(), String> {
         }
         let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         eprintln!(
-            "seed {seed} failed: stuck for good\n{}\n\nthe host said:\n{}",
+            "seed {seed} failed: stuck for good\n{}\n\nthe host is {}\n\nthe host said:\n{}",
             read("run.log"),
+            threads(&read("host.pid")),
             read("host.log")
         );
         die();
@@ -644,6 +646,22 @@ fn a_killed_host_loses_nothing() {
 fn the_host_of_a_kill_run() {
     if let Some(dir) = std::env::var_os(DIR) {
         serve(Path::new(&dir));
+    }
+}
+
+/// What the threads of process `pid` wait for, or that it is gone.
+fn threads(pid: &str) -> String {
+    let script = format!(
+        "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($p) {{ \
+         \"there, exited: $($p.HasExited)\"; $p.Threads | \
+         ForEach-Object {{ \"$($_.Id) $($_.ThreadState) $($_.WaitReason)\" }} }} else {{ 'gone' }}"
+    );
+    let asked = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output();
+    match asked {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(error) => format!("not known: {error}"),
     }
 }
 
