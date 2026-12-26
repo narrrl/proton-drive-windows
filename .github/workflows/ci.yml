@@ -69,6 +69,7 @@ jobs:
         run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
       - name: Tests
+        timeout-minutes: 15
         env:
           PDFS_SIM_SEED: ${{ matrix.arch == 'x64' && '1-20' || '21-40' }}
         run: cargo test --workspace --locked --all-features -- --nocapture

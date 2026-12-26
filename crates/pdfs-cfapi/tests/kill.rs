@@ -19,6 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,10 @@ use pdfs_drive::sim::rng::Rng;
 use pdfs_store::cache::ContentCache;
 use pdfs_store::db::Db;
 use pdfs_vfs::standalone::DriveHost;
+
+/// Longer than any run takes. Windows itself gives up on a host after a
+/// minute.
+const STUCK: Duration = Duration::from_secs(300);
 
 /// What the host's process reads from its environment.
 const DIR: &str = "PDFS_KILL_DIR";
@@ -86,7 +91,16 @@ impl Run {
 
     fn note(&mut self, line: String) {
         let at = self.started.elapsed().as_secs_f64();
-        self.log.push(format!("{at:>8.3}s {line}"));
+        let line = format!("{at:>8.3}s {line}");
+        // For the watchdog.
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.0.join("run.log"));
+        if let Ok(mut log) = log {
+            let _ = writeln!(log, "{line}");
+        }
+        self.log.push(line);
     }
 
     fn execute(&mut self, rng: &mut Rng) -> Result<(), String> {
@@ -517,7 +531,23 @@ fn run(seed: u64) -> Result<(), String> {
         log: Vec::new(),
         started: Instant::now(),
     };
-    run.execute(&mut Rng::new(seed)).map_err(|failure| {
+    let dir = run.dir.0.clone();
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(STUCK) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+        let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        eprintln!(
+            "seed {seed} failed: stuck for good\n{}\n\nthe host said:\n{}",
+            read("run.log"),
+            read("host.log")
+        );
+        die();
+    });
+    let ran = run.execute(&mut Rng::new(seed));
+    drop(done);
+    ran.map_err(|failure| {
         run.end();
         let host = std::fs::read_to_string(run.dir.0.join("host.log")).unwrap_or_default();
         format!(
