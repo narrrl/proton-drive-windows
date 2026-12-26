@@ -84,6 +84,8 @@ those changes.
 - **A new file is no longer deleted on Drive along with an old one of the same name.** It could happen when the
   old one was deleted as it was uploaded, and the host was started again before Drive heard of it
   ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file renamed over a file just written keeps its content.** Drive could get the bytes of the file it
+  replaced ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **The host can be killed at any moment.** Test runs that do so found crashes that lost a save, made a conflict
   copy or left a file under its old name. The fixes in the shared crates are B384 to B401 there ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A rename made just as the host started could be undone on Drive,** while the folder on the PC kept the

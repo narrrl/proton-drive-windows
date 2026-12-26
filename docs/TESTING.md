@@ -41,10 +41,10 @@ cargo test -p pdfs-cfapi --all-features --test kill -- --nocapture
 A kill may bring back what was deleted or moved just before it: Windows had not told the host yet.
 It must never lose or change a file that was not deleted.
 
-A program whose change Windows was asking the host about as it died waits: a minute at most for a rename or a
-read, and without an end for a delete. The run then starts the next host while the program still waits. The dead one
-may have noted the change already, and then the next one makes it. A change that is refused is made again, as a user
-would.
+A program whose change Windows was asking the host about as it died can wait without an end, for a delete or a
+rename, and the next host does not free it. The run starts that host while the program still waits, and cancels the
+change ten seconds after the kill, as a user would. The dead host may have noted the change already, and then the next
+one makes it. A change that is refused or cancelled is made again.
 
 ## Writing a sync root test
 

@@ -619,6 +619,8 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
     let context = unsafe { &*(info.CallbackContext as *const Context<H, L>) };
     let rename = unsafe { (*params).Anonymous.Rename };
     let target = unsafe { rename.TargetPath.to_string() }.unwrap_or_default();
+    // SAFETY: a NUL-terminated string for the length of the call.
+    let source = unsafe { info.NormalizedPath.to_string() }.ok();
     let in_scope = rename.Flags.0 & CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE.0 != 0;
     let status = match unsafe { identity_of(info) } {
         // Not a placeholder of ours: nothing on Drive to change.
@@ -647,6 +649,9 @@ unsafe extern "system" fn on_notify_rename<H: ReadsHost + ListingsHost, L: Chang
                             &folder.iter().fold(root, |path, name| path.join(name)),
                         )
                     })?;
+                    if let Some(from) = source.and_then(|path| below_root(&context.root, &path)) {
+                        context.local.announce(&id, from);
+                    }
                     context.local.rename(&id, &to, &name)
                 })),
             )

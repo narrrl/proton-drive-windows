@@ -41,6 +41,10 @@ use crate::remote::Change;
 /// came is found then.
 const RENAMING: Duration = Duration::from_secs(10);
 
+/// How long the place an item was renamed from is remembered, for a rename
+/// that was announced and failed.
+const FAILED: Duration = Duration::from_secs(3600);
+
 /// Renames Windows announced and may not have done yet. The tree has the new
 /// name already, so a scan that meets the old one on disk must not take it for
 /// a rename back.
@@ -50,10 +54,13 @@ struct Announced {
     /// When the running scan started to compare. What was announced shortly
     /// before that still counts, however long the scan takes.
     since: Option<Instant>,
+    /// Where on disk each item was when its rename was announced.
+    from: HashMap<NodeUid, (Instant, Vec<String>)>,
 }
 
 impl Announced {
     fn forget_old(&mut self) {
+        self.from.retain(|_, (at, _)| at.elapsed() < FAILED);
         let since = self.since.unwrap_or_else(Instant::now);
         self.at
             .retain(|_, at| since.saturating_duration_since(*at) < RENAMING);
@@ -496,9 +503,65 @@ where
         local_name: &str,
         source: &Path,
     ) -> Result<Identity, LocalError<E>> {
+        self.take_file(parent, local_name, source, |_, _| false)
+    }
+
+    /// Note that Windows is about to rename `id`, which is at `from` on disk.
+    pub fn announce(&self, id: &Identity, from: Vec<String>) {
+        let mut announced = self.announced.lock();
+        announced.forget_old();
+        announced
+            .from
+            .insert(id.uid.clone(), (Instant::now(), from));
+    }
+
+    /// Whether the rename that gave the item `uid` its place in the tree has
+    /// not reached the disk: `is_at` says that the item is at a path. One that
+    /// never came is taken back.
+    fn is_ahead(&self, uid: &NodeUid, is_at: impl Fn(&[String], &NodeUid) -> bool) -> bool {
+        let from: Vec<(NodeUid, Vec<String>)> = {
+            let announced = self.announced.lock();
+            let from = announced.from.iter();
+            from.map(|(uid, (_, path))| (uid.clone(), path.clone()))
+                .collect()
+        };
+        let Some((_, path)) = from.into_iter().find(|(id, _)| self.known_as(id) == *uid) else {
+            return false;
+        };
+        if !is_at(&path, uid) {
+            return false;
+        }
+        if !self.being_renamed().contains(uid)
+            && let Some((name, folder)) = path.split_last()
+            && let Ok(folder) = self.folder_at(folder)
+            && let Err(error) = self.rename_into(uid, &folder.uid, name)
+        {
+            debug!(%uid, ?error, "a rename that never came could not be taken back");
+        }
+        true
+    }
+
+    /// [`Local::create_file`], for a file seen on disk. `is_at` says whether
+    /// the placeholder of an item is at a path.
+    ///
+    /// Between the moment Windows announces a rename over this file and the
+    /// moment it does it, the tree has the other item under the name and the
+    /// disk still has this file. Taken for that item's new content, its bytes
+    /// replaced the renamed file's on Drive.
+    pub fn take_file(
+        &self,
+        parent: &Identity,
+        local_name: &str,
+        source: &Path,
+        is_at: impl Fn(&[String], &NodeUid) -> bool,
+    ) -> Result<Identity, LocalError<E>> {
         let parent = self.find(&parent.uid)?.ino;
         if let Some(known) = self.named(parent, local_name, false) {
             let base = self.identity(known)?;
+            if self.is_ahead(&base.uid, is_at) {
+                debug!(uid = %base.uid, name = local_name, "a rename over the file is under way");
+                return Err(LocalError::Namespace(NamespaceError::Busy));
+            }
             debug!(uid = %base.uid, name = local_name, "a file was replaced on disk");
             self.commit(&base, source)?;
             return self.identity(known);
@@ -722,10 +785,46 @@ mod tests {
         *r.local.announced.lock() = Announced {
             at: HashMap::from([(a.uid.clone(), announced)]),
             since: Some(started),
+            ..Announced::default()
         };
         assert_eq!(r.local.being_renamed(), HashSet::from([a.uid]));
         r.local.scanning(false);
         assert!(r.local.being_renamed().is_empty());
+    }
+
+    /// Windows asks before it renames a file over another, and the watch can
+    /// come to the old one in between.
+    #[test]
+    fn a_file_about_to_be_replaced_is_not_the_new_ones_content() {
+        let r = root();
+        let top = r.f.provider.root_identity();
+        let a = r.item(&top, "a.txt");
+        let old = r.f.dir.0.join("old");
+        std::fs::write(&old, b"what is replaced").unwrap();
+        r.local.announce(&a, vec!["a.txt".into()]);
+        r.local.rename(&a, &top, "big.bin").unwrap();
+        let before = |at: &[String], uid: &NodeUid| at == ["a.txt"] && *uid == a.uid;
+        let taken = r.local.take_file(&top, "big.bin", &old, before);
+        assert!(matches!(
+            taken,
+            Err(LocalError::Namespace(NamespaceError::Busy))
+        ));
+        assert_eq!(
+            r.drained()["big.bin"],
+            Entry::File(Arc::new(b"alpha".to_vec()))
+        );
+
+        // A rename that never came: the file under the name is another one.
+        r.local.announced.lock().at.clear();
+        assert!(r.local.take_file(&top, "big.bin", &old, before).is_err());
+        assert!(r.tree_names(&top).contains(&"a.txt".to_string()));
+        r.local.take_file(&top, "big.bin", &old, before).unwrap();
+        let drive = r.drained();
+        assert_eq!(drive["a.txt"], Entry::File(Arc::new(b"alpha".to_vec())));
+        assert_eq!(
+            drive["big.bin"],
+            Entry::File(Arc::new(b"what is replaced".to_vec()))
+        );
     }
 
     #[test]

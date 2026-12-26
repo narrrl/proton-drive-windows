@@ -348,7 +348,12 @@ impl<L: ChangeHost> Settler<L> {
                 let made = if metadata.is_dir() {
                     local.create_folder(&parent, &name)
                 } else {
-                    local.create_file(&parent, &name, path)
+                    local.take_file(&parent, &name, path, |at, uid| {
+                        matches!(
+                            self.state_at(&self.at(at)),
+                            State::Held { id, .. } if id.uid == *uid
+                        )
+                    })
                 };
                 match made {
                     Ok(id) => {
