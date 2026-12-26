@@ -5,6 +5,7 @@
 | Unit tests | `#[cfg(test)]` modules in both crates | Linux and Windows | The platform-free decisions: listings, identities, local changes, remote changes, pin rules, fetch ranges, restore, command parsing |
 | Sync root tests | `crates/pdfs-cfapi/tests/windows.rs` | Windows | A real sync root on NTFS served from the fake Drive: listing, hydrating, cancelling, deletes, renames, edits, new items, Drive's changes, pins, a restart |
 | Conformance | `crates/pdfs-cfapi/tests/conformance.rs` | Windows | The shared filesystem conformance scenarios of `pdfs-vfs`, run through a sync root, with the errors Windows gives where Win32 has no POSIX code |
+| Kill runs | `crates/pdfs-cfapi/tests/kill.rs` | Windows | A host that is killed at any moment, again and again, while files in its sync root change. The next one must bring the folder and Drive to the same state, with every file as the user left it |
 | Host tests | `crates/pdfs-host/src/*.rs` | Windows | The single-instance lock, the stop signal, the control pipe end to end |
 | Installer | the `msi` CI job | Windows | Build, install, check, uninstall |
 
@@ -23,6 +24,22 @@ On Linux the same command runs the unit tests; the Windows tests are left out by
 The sync root tests register real sync roots under `%TEMP%`, one at a time. A test that panics
 still unregisters its root on the way out. If a run is killed, a stale registration of a
 folder under `%TEMP%` can stay behind; it does no harm, and each run uses new folders.
+
+## Kill runs
+
+The host runs in a process of its own and is killed after a random time, or at the moment Drive has
+made its nth change. The fake Drive keeps a journal on disk, so it outlives the host. After a few
+kills the last host has a minute to bring both sides together.
+
+Each run follows a seed. A failure prints it, with what was done to the folder and the host's log:
+
+```powershell
+$env:PDFS_SIM_SEED = "20"      # one run, or a range: "1-40"
+cargo test -p pdfs-cfapi --all-features --test kill -- --nocapture
+```
+
+A kill may bring back what was deleted or moved just before it: Windows had not told the host yet.
+It must never lose or change a file that was not deleted.
 
 ## Writing a sync root test
 

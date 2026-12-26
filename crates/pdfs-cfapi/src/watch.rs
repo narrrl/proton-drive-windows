@@ -536,14 +536,21 @@ impl<L: ChangeHost> Settler<L> {
                         let Some(change) = self.local.to_show(change) else {
                             continue;
                         };
-                        // Trashed or moved since the tree was read.
-                        if let Change::Create { folder, item } = &change
-                            && !self
+                        if let Change::Create { folder, item } = &change {
+                            // Deleted while no host ran, and saved before that.
+                            // The tree has the size from before the save. Drive
+                            // tells of the file once the save is through.
+                            if self.local.parts().content_on_its_way(&item.identity.uid) {
+                                continue;
+                            }
+                            // Trashed or moved since the tree was read.
+                            if !self
                                 .local
                                 .folder_at(folder)
                                 .is_ok_and(|f| self.local.holds(&f.uid, &item.identity.uid))
-                        {
-                            continue;
+                            {
+                                continue;
+                            }
                         }
                         if let Err(error) = crate::follow::apply(&base, self.local.parts(), &change)
                         {

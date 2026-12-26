@@ -68,6 +68,19 @@ those changes.
 
 ### Fixed
 
+- **An empty folder works.** Windows refused every program in the folder of an empty Drive, and in every
+  empty folder from Drive ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A program that only adds to a file has its changes uploaded.** Windows goes on calling such a file
+  unchanged, as with many logs ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file moved into a folder made a moment ago is moved on Drive too** ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **An edit that is still uploading keeps its bytes** when Drive reports a change of the same file. The file
+  could become online-only with the size it had before ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A new file no longer shows twice for a while,** the second time under a name with an escape in it, when it
+  was renamed as it was uploaded or another file took its place just before the host ended ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **A file moved to another folder under a new name arrives there** when that folder has a file of the old name.
+  It was tried again for ever ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
+- **The host can be killed at any moment.** Test runs that do so found crashes that lost a save, made a conflict
+  copy or left a file under its old name. The fixes in the shared crates are B384 to B398 there ([#26](https://github.com/narrrl/proton-drive-windows/pull/26)).
 - **A rename made just as the host started could be undone on Drive,** while the folder on the PC kept the
   new name until the next start ([#22](https://github.com/narrrl/proton-drive-windows/pull/22)).
 - **Fixes from the Linux client for the upload queue.** They cover files that could end up empty, doubled or

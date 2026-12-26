@@ -8,7 +8,7 @@ use std::time::Duration;
 use pdfs_core::lockrank::{Rank, Ranked};
 use pdfs_drive::{DriveApi, node_revision_id, parse_uid};
 use pdfs_store::cache::ContentCache;
-use pdfs_store::db::{Db, OP_RENAME, OP_REVISION, OP_TRASH, local_lid};
+use pdfs_store::db::{Db, OP_CREATE, OP_RENAME, OP_REVISION, OP_TRASH, local_lid};
 use pdfs_vfs::ids::is_local_uid;
 use pdfs_vfs::listings::{ListError, Listings, ListingsHost};
 use pdfs_vfs::names::{Listing, Omitted, Platform};
@@ -82,6 +82,16 @@ impl Parts {
             rename: queued(OP_RENAME),
             trash: self.writes.hidden().contains(uid) || queued(OP_TRASH),
         }
+    }
+
+    /// Whether `uid` has content that is not through to Drive yet: an edit, or
+    /// all of a new file.
+    pub fn content_on_its_way(&self, uid: &NodeUid) -> bool {
+        self.on_its_way(uid).edit
+            || self
+                .db
+                .has_pending_op(&uid.to_string(), OP_CREATE)
+                .unwrap_or(true)
     }
 
     /// Whether the revision `node` has was made here.
@@ -307,8 +317,14 @@ impl<H: ReadsHost + ListingsHost> Provider<H> {
         let mut folders = vec![self.root.clone()];
         let mut restored = 0;
         while let Some(folder) = folders.pop() {
-            let nodes = match self.parts.db.children_if_listed(&folder) {
-                Ok(Some(nodes)) => nodes,
+            let nodes: Vec<Node> = match self.parts.db.children_if_listed(&folder) {
+                // The store keeps a file deleted here until its trash is
+                // through. Put back, it was in the way of the file that took
+                // its name.
+                Ok(Some(nodes)) => nodes
+                    .into_iter()
+                    .filter(|node| !self.parts.on_its_way(&node.uid).trash)
+                    .collect(),
                 Ok(None) => continue,
                 Err(error) => {
                     warn!(%folder, %error, "a listed folder could not be read from the store");
@@ -532,6 +548,42 @@ mod tests {
         assert_eq!(known(&third, &docs), Some(true));
         let b = f.drive.lookup("docs/b.txt").unwrap();
         assert!(third.parts().state().by_uid.contains_key(&b));
+    }
+
+    /// A host killed right after a file was deleted or made finds the one gone
+    /// and the other there.
+    #[test]
+    fn a_new_start_knows_what_was_changed_last() {
+        let f = Fixture::new();
+        let root = f.provider.root().clone();
+        let items = f.provider.placeholders(&root).unwrap().items;
+        let a = items.iter().find(|p| p.name == "a.txt").unwrap();
+        let parts = f.provider.parts();
+        let host = f.drive_host();
+        parts
+            .db
+            .replace_ops_with_trash(&a.identity.uid.to_string(), "a.txt", 1)
+            .unwrap();
+        host.drain()
+            .queue_local_node_authorized(&root, "made.txt", false, false)
+            .unwrap();
+
+        let node =
+            f.rt.block_on(DriveApi::get_node(&f.client, &root))
+                .unwrap()
+                .unwrap();
+        let next = Provider::standalone(
+            node,
+            Arc::new(f.client.clone()),
+            parts.db.clone(),
+            parts.cache.clone(),
+            f.rt.handle().clone(),
+        );
+        next.restore();
+        let shown = next.shown().remove(0).items;
+        let mut names: Vec<&str> = shown.values().map(|item| item.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["big.bin", "docs", "made.txt", "what？.txt"]);
     }
 
     #[test]
