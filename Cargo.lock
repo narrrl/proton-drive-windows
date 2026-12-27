@@ -2471,7 +2471,7 @@ dependencies = [
 [[package]]
 name = "pdfs-core"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=8bc643e373da258c422400712e5865ec4ae72e26#8bc643e373da258c422400712e5865ec4ae72e26"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf#4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2502,7 +2502,7 @@ dependencies = [
 [[package]]
 name = "pdfs-drive"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=8bc643e373da258c422400712e5865ec4ae72e26#8bc643e373da258c422400712e5865ec4ae72e26"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf#4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf"
 dependencies = [
  "async-trait",
  "futures",
@@ -2544,7 +2544,7 @@ dependencies = [
 [[package]]
 name = "pdfs-store"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=8bc643e373da258c422400712e5865ec4ae72e26#8bc643e373da258c422400712e5865ec4ae72e26"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf#4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf"
 dependencies = [
  "libc",
  "parking_lot 0.13.0",
@@ -2561,7 +2561,7 @@ dependencies = [
 [[package]]
 name = "pdfs-vfs"
 version = "4.5.0"
-source = "git+https://github.com/narrrl/proton-drive-linux?rev=8bc643e373da258c422400712e5865ec4ae72e26#8bc643e373da258c422400712e5865ec4ae72e26"
+source = "git+https://github.com/narrrl/proton-drive-linux?rev=4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf#4ee330889df0e4d3ff6f11bcc10aaa79beaee1cf"
 dependencies = [
  "futures",
  "libc",
@@ -2746,9 +2746,9 @@ dependencies = [
 
 [[package]]
 name = "proton-auth-rs"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "897e28140055e76996e300a12a06f64b83b36e547bf0db5cdf5886366e21a114"
+checksum = "383975c6622bc8ec33b66ed64edfddc35579cacc0013199702e879664f50001a"
 dependencies = [
  "apple-native-keyring-store",
  "dbus",
@@ -2773,9 +2773,9 @@ dependencies = [
 
 [[package]]
 name = "proton-drive-rs"
-version = "0.19.2"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f41c51ef71475aca16440d00d525bfe54a9d1d1efe64cc8c63ea207a6ca5f7dc"
+checksum = "3176d79555ff34f0c30c4e322eddccb7647a93f47bfb335325c212b892300da6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2826,9 +2826,9 @@ dependencies = [
 
 [[package]]
 name = "proton-media-rs"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "657db7d2c7b6f4ac08b2e2f8c986dcd43bde48941caf29edb24af037c1fdf2df"
+checksum = "dd3a4a2c1b7b2c72c22d3bc382b9dc7dec3b7578b1885cbad3bc83254b7e0209"
 dependencies = [
  "async-trait",
  "futures",
@@ -2841,9 +2841,9 @@ dependencies = [
 
 [[package]]
 name = "proton-sdk"
-version = "0.19.2"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5f4cd5ce064f9a9483024f47d43bc0b7887979877816b799080e44b24e2af3b"
+checksum = "bbaed7b7358555702661bd45c2293ed43c7e809915483f6aea2dbdaa1f9e54f9"
 dependencies = [
  "aes-gcm",
  "async-trait",
