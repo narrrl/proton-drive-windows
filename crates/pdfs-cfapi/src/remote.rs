@@ -1044,7 +1044,7 @@ mod tests {
         let sent = op.created_at;
         parts
             .db
-            .note_create_target(op.id, &top.uid.to_string(), "made.txt", sent)
+            .note_send_target(op.id, &top.uid.to_string(), "made.txt", sent)
             .unwrap();
         r.f.drive.device().write("made.txt", b"made here");
         // Renamed since, so the name on Drive is free here.

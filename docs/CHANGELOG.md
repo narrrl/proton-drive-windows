@@ -63,6 +63,8 @@ those changes.
 
 ### Changed
 
+- **A file that is not what its author signed is refused** with an error, before any of its content
+  is used. A file over 200 MB takes longer to open for the first time (proton-sdk 0.20).
 - **Downloads take less processor time,** and a folder with many files opens their details on all
   processor cores (proton-sdk 0.19.2).
 - **The host stays when it cannot serve the folder,** says why, and tries again each minute. It used to
